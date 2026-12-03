@@ -185,6 +185,20 @@ if [ -L "$CURRENT_LINK" ] && [ -f "$CURRENT_LINK/.release-sha" ]; then
     CURRENT_SHA="$(cat "$CURRENT_LINK/.release-sha" 2>/dev/null || true)"
 fi
 
+sync_native_app() {
+    # Build/refresh MacControlLanes.app for Macs whose desktop lane uses the native engine. Never fails the
+    # update: the installed app (or the Peekaboo fallback) keeps working when a build is skipped or fails.
+    MCL_DATA_DIR="$DATA_DIR" MCL_CONFIG_DIR="$CONFIG_DIR" "$PY" -I -B -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import install
+res = install.install_native_app()
+if res.get("rebuilt") or res.get("error"):
+    print(json.dumps(res))
+' "$CURRENT_LINK/src" 2>>"$LOG_FILE" | while IFS= read -r line; do log_msg "native app: $line"; done
+    return 0
+}
+
 sync_helper() {
     # Install or rebuild Lanes Helper when missing or when helper/ source hash changes
     # (preserves Accessibility TCC grant when helper/ sources are unchanged). Returns 1 on failure.
@@ -290,6 +304,7 @@ fi
 if [ "$REMOTE_SHA" = "$CURRENT_SHA" ]; then
     # Retry a helper build that failed or is missing (cheap no-op when the source hash already matches).
     sync_helper || true
+    sync_native_app
     printf 'no change (already at %s)\n' "$SHORT_SHA"
     exit 0
 fi
@@ -367,6 +382,7 @@ fi
 
 rm -f "$PENDING_FILE"
 prune_releases "$STAGE_DIR" "$PREV_TARGET"
+sync_native_app
 
 log_msg "updated to $SHORT_SHA (previous: ${PREV_TARGET:-none})"
 notify "Mac Control Lanes updated" "Updated to $SHORT_SHA. New agent sessions will use it."

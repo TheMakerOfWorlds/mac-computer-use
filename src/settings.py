@@ -25,6 +25,8 @@ NATIVE_MESSAGING_DIR = CHROME / "NativeMessagingHosts"
 PEEK_VERSION = "4.9.10"
 PEEK = DATA / f"peekaboo-{PEEK_VERSION}"
 APP = PEEK / "Peekaboo.app"
+NATIVE_APP = HOME / "Applications/MacControlLanes.app"
+DESKTOP_ENGINES = ("peekaboo", "native")
 DEPS = DATA / "deps"
 DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
 LAUNCHD_LABEL = "com.mac-control-lanes.autoupdate"
@@ -41,6 +43,7 @@ REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 PATH_KEYS = {
     "peekaboo_cli",
     "peekaboo_app",
+    "native_app",
     "tokens_dir",
     "workers_dir",
     "locks_dir",
@@ -59,6 +62,7 @@ def resolved_paths(cfg=None):
     defaults = {
         "peekaboo_cli": PEEK / "peekaboo",
         "peekaboo_app": APP,
+        "native_app": NATIVE_APP,
         "tokens_dir": TOKENS,
         "workers_dir": DATA / "workers",
         "locks_dir": CONF / "locks",
@@ -181,6 +185,8 @@ def _validate(cfg, strict):
         raise ValueError("chrome_transport must be auto, cdp, or extension")
     if transport == "cdp" and engine == "playwright":
         raise ValueError("chrome_transport = 'cdp' requires engine = 'patchright'")
+    if cfg.get("desktop_engine", "peekaboo") not in DESKTOP_ENGINES:
+        raise ValueError("desktop_engine must be peekaboo or native")
     for key, default in (("desktop", True), ("allow_foreground", True)):
         if not isinstance(cfg.get(key, default), bool):
             raise ValueError(f"{key} must be true or false")

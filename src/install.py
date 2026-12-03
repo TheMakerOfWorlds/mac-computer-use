@@ -348,6 +348,103 @@ HELPER_SOURCE_FILES = (
 )
 
 
+NATIVE_SOURCE_ITEMS = ("Package.swift", "build.sh", "Sources", "packaging", "plugin", "scripts/v2/bundle.py")
+
+
+def native_source_hash(root=None):
+    """Deterministic SHA-256 over everything build.sh compiles into MacControlLanes.app."""
+    base = Path(root) if root is not None else ROOT
+    h = hashlib.sha256()
+    for item in NATIVE_SOURCE_ITEMS:
+        path = base / item
+        files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else ([path] if path.is_file() else [])
+        for file in files:
+            if file.name == ".DS_Store":
+                continue
+            h.update(str(file.relative_to(base)).encode("utf-8"))
+            h.update(b"\0")
+            h.update(file.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def _swift_major(runner=subprocess.run):
+    try:
+        out = runner(["/usr/bin/xcrun", "swift", "--version"], capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"Swift version (\d+)\.", (out.stdout or "") + (out.stderr or ""))
+    return int(match.group(1)) if match else None
+
+
+def _developer_id_identity(runner=subprocess.run):
+    try:
+        out = runner(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+                     capture_output=True, text=True, timeout=10, check=False).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r'"(Developer ID Application: [^"]+)"', out)
+    return match.group(1) if match else None
+
+
+def install_native_app(cfg=None, *, runner=subprocess.run, root=None, app_path=None, data_dir=None):
+    """Build and install MacControlLanes.app when the desktop lane uses the native engine.
+
+    Only rebuilds when its sources change, signs with the Mac's Developer ID identity so privacy grants
+    persist, and keeps the installed app on any failure (the desktop lane then falls back to Peekaboo)."""
+    cfg = cfg if cfg is not None else (load(CONFIG) if CONFIG.is_file() else {})
+    if not cfg.get("desktop", True) or cfg.get("desktop_engine", "peekaboo") != "native":
+        return {"installed": False, "skipped": "desktop_engine is not native"}
+    root = Path(root) if root is not None else ROOT
+    app = Path(app_path) if app_path is not None else resolved_paths(cfg)["native_app"]
+    data = Path(data_dir) if data_dir is not None else DATA
+    if not (root / "Package.swift").is_file() or not (root / "build.sh").is_file():
+        return {"installed": app.is_dir(), "skipped": "no native sources in this release"}
+    stamp = data / ".native-app-source-sha256"
+    current = native_source_hash(root)
+    if app.is_dir() and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == current:
+        return {"installed": True, "rebuilt": False}
+    major = _swift_major(runner)
+    if major is None or major < 6:
+        return {"installed": app.is_dir(), "skipped": "needs a Swift 6 toolchain (Xcode or Command Line Tools 16+)"}
+    identity = _developer_id_identity(runner)
+    if not identity:
+        return {"installed": app.is_dir(), "skipped": "needs a Developer ID Application signing identity"}
+    commit = (root / ".release-sha").read_text(encoding="utf-8").strip() if (root / ".release-sha").is_file() else ""
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix="native-build-", dir=data))
+    try:
+        env = dict(os.environ, SIGNING_IDENTITY=identity)
+        if re.fullmatch(r"[0-9a-f]{40}", commit):
+            env["MCL_BUILD_COMMIT"] = commit
+        res = runner(["/bin/bash", str(root / "build.sh"), "release", str(out)], cwd=str(root), env=env,
+                     capture_output=True, text=True, timeout=3600, check=False)
+        built = out / "MacControlLanes.app"
+        if res.returncode != 0 or not built.is_dir():
+            tail = ((res.stderr or "") + (res.stdout or "")).strip().splitlines()[-3:]
+            return {"installed": app.is_dir(), "error": "build failed: " + " | ".join(tail)}
+        app.parent.mkdir(parents=True, exist_ok=True)
+        staged = app.with_name(app.name + ".new")
+        shutil.rmtree(staged, ignore_errors=True)
+        runner(["/usr/bin/ditto", str(built), str(staged)], check=True, capture_output=True, timeout=600)
+        was_running = runner(["/usr/bin/pgrep", "-f", str(app / "Contents/MacOS/")], capture_output=True,
+                             check=False).returncode == 0
+        if was_running:
+            runner(["/usr/bin/pkill", "-TERM", "-f", str(app / "Contents/MacOS/")], capture_output=True, check=False)
+        previous = app.with_name(app.name + ".previous")
+        shutil.rmtree(previous, ignore_errors=True)
+        if app.exists():
+            app.rename(previous)
+        staged.rename(app)
+        shutil.rmtree(previous, ignore_errors=True)
+        atomic_write(stamp, (current + "\n").encode("utf-8"), 0o600)
+        if was_running:
+            runner(["/usr/bin/open", "-g", str(app)], capture_output=True, timeout=30, check=False)
+        return {"installed": True, "rebuilt": True}
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+
+
 def helper_source_hash(helper_dir=None):
     """Compute a deterministic SHA-256 over helper/ source files."""
     base = Path(helper_dir) if helper_dir is not None else (ROOT / "helper")
@@ -725,6 +822,10 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
         stage_release(Path(temp))
     write_runtime(node, repo)
     install_tab_group_extension_and_host(cfg)
+    if desktop and cfg.get("desktop_engine", "peekaboo") == "native":
+        native = install_native_app(cfg)
+        print("Mac Control Lanes app: " + (native.get("error") or native.get("skipped")
+              or ("built and installed" if native.get("rebuilt") else "up to date")))
     client_sync.apply(changes)
     if auto_update:
         install_launchd_agent()

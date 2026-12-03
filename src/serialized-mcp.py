@@ -2,7 +2,7 @@
 """Run an MCP stdio server with lazy backend startup, per-lane inventory caching,
 Peekaboo idle stop, Chrome challenge handoff, and tools/call serialization.
 
-usage: serialized-mcp.py LOCK_NAME [--chrome|--headless|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]
+usage: serialized-mcp.py LOCK_NAME [--chrome|--headless|--native|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]
 
 Each tools/call holds ~/.config/mac-control-lanes/locks/LOCK_NAME.lock (shared by
 every agent using the lane) until its response arrives. MCP initialization and
@@ -173,6 +173,20 @@ CLOSE_DESCRIPTION = (
     "Close every tab you opened in this Chrome profile (and your window if now empty), "
     "then disconnect. Shared user tabs are released, not closed. Next browser call reconnects."
 )
+
+
+def native_instructions():
+    return (
+        "Native macOS app control on this Mac via the Mac Control Lanes app (background by default; foreground and clipboard available).\n"
+        "Defaults: `observe` a window for fresh refs and a receipt, then `act` on that receipt/window, batching steps; "
+        "`manage` launches apps without activating them, lists/arranges windows, and reads or writes the clipboard. "
+        "Input goes to the target in the background when possible and briefly uses the foreground when it must.\n"
+        "Windows: restore minimized/off-screen windows with `manage` before acting; re-`observe` before retrying an unconfirmed action.\n"
+        "TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
+        "Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
+        "Cleanup: close windows/apps you launched only for the task (e.g. Messages after fetching a 2FA code); leave open only if the user needs them and say which.\n"
+        f"{bug_to_pr_line()}"
+    )
 
 
 def peekaboo_instructions():
@@ -1197,6 +1211,8 @@ def classify_call(message):
         return classify_chrome_call(message)
     if headless:
         return (fcntl.LOCK_SH, None, None)  # each session has its own browser
+    if native:
+        return (fcntl.LOCK_SH, None, None)  # the app serializes per window itself
     return classify_peekaboo_call(message)
 
 
@@ -1596,6 +1612,8 @@ def add_instructions(line):
         instructions = peekaboo_instructions()
     elif headless:
         instructions = headless_instructions()
+    elif native:
+        instructions = native_instructions()
     else:
         return encode(message)
     result["instructions"] = f"{existing}\n\n{instructions}" if existing else instructions
@@ -2536,27 +2554,28 @@ def stop_on_signal(signum, frame):
 
 
 args = sys.argv[1:]
-usage = "usage: serialized-mcp.py LOCK_NAME [--chrome|--headless|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]"
+usage = "usage: serialized-mcp.py LOCK_NAME [--chrome|--headless|--native|--peekaboo|--peekaboo-background|--peekaboo-foreground] -- COMMAND [ARGS...]"
 if len(args) < 3 or "--" not in args:
     raise SystemExit(usage)
 separator = args.index("--")
 options = args[:separator]
 command = args[separator + 1 :]
 if not command or len(options) not in (1, 2) or (
-    len(options) == 2 and options[1] not in ("--chrome", "--headless", "--peekaboo", "--peekaboo-background", "--peekaboo-foreground")
+    len(options) == 2 and options[1] not in ("--chrome", "--headless", "--native", "--peekaboo", "--peekaboo-background", "--peekaboo-foreground")
 ):
     raise SystemExit(usage)
 lock_name = options[0]
 mode_flag = options[1] if len(options) == 2 else None
 chrome = mode_flag == "--chrome"
 headless = mode_flag == "--headless"
+native = mode_flag == "--native"
 peekaboo_mode = (
     "unified" if mode_flag == "--peekaboo"
     else "background" if mode_flag == "--peekaboo-background"
     else "foreground" if mode_flag == "--peekaboo-foreground"
     else None
 )
-mode_tag = "chrome" if chrome else "headless" if headless else ("peekaboo" if peekaboo_mode == "unified" else (f"peekaboo-{peekaboo_mode}" if peekaboo_mode else "default"))
+mode_tag = "chrome" if chrome else "headless" if headless else "native" if native else ("peekaboo" if peekaboo_mode == "unified" else (f"peekaboo-{peekaboo_mode}" if peekaboo_mode else "default"))
 
 lock_root = os.environ.get("MCL_LOCK_DIR") or os.path.expanduser("~/.config/mac-control-lanes/locks")
 os.makedirs(lock_root, mode=0o700, exist_ok=True)
@@ -2618,7 +2637,7 @@ janitor_results = None
 workers_lock = threading.Lock()
 worker_threads = []
 
-if (peekaboo_mode or headless) and peekaboo_idle_timeout > 0:
+if (peekaboo_mode or headless or native) and peekaboo_idle_timeout > 0:
     threading.Thread(target=idle_watchdog, daemon=True).start()
 
 signal.signal(signal.SIGINT, stop_on_signal)

@@ -2,6 +2,7 @@ engine = "patchright" # or "playwright"
 # chrome_transport = "auto" # opt-in Chrome 144+ CDP (asks Allow per connection); "cdp" = CDP only; default "extension"
 # desktop = false # browser-only (./install.sh --browser-only sets this)
 # headless = false # removes the invisible chrome-headless lane (fresh private profile per session)
+# desktop_engine = "native" # use the Mac Control Lanes app instead of Peekaboo (falls back to Peekaboo until the app is ready)
 # Repository used for auto-updates and bug-to-PR hints.
 repo = "TheMakerOfWorlds/mac-control-lanes"
 

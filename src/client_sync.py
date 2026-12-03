@@ -152,8 +152,12 @@ def _toml_value(value):
 def describe_lanes(cfg):
     lines = []
     if cfg.get("desktop", True):
-        mode = "background by default; `foreground: true` when needed" if cfg.get("allow_foreground", True) else "background only"
-        lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac ({mode})")
+        if cfg.get("desktop_engine", "peekaboo") == "native":
+            lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac via the Mac Control Lanes app "
+                         "(`observe`/`act`/`manage`; background by default; falls back to Peekaboo tools if the app is unavailable)")
+        else:
+            mode = "background by default; `foreground: true` when needed" if cfg.get("allow_foreground", True) else "background only"
+            lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac ({mode})")
     for key, profile in cfg.get("profiles", {}).items():
         lane_name = chrome_lane(cfg, key, profile)
         label = profile.get("label") or key

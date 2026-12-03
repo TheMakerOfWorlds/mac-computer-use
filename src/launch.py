@@ -49,6 +49,40 @@ def ensure_short_sockets_dir(env):
 _ensure_short_pw_sockets_dir = ensure_short_sockets_dir
 
 
+def native_desktop_ready(paths, *, start=True, wait=4.0, runner=subprocess.run, clock=time.monotonic, nap=time.sleep):
+    """Return (lanesctl path, None) when the Mac Control Lanes app answers, else (None, reason).
+
+    Starts the app in the background once if it is installed but not running, so the desktop lane
+    can fall back to Peekaboo instead of failing when the app is missing, unpaired or unhealthy."""
+    app = Path(paths["native_app"])
+    ctl = app / "Contents/Helpers/lanesctl"
+    if not os.access(ctl, os.X_OK):
+        return None, f"{app} is not installed"
+    status = {}
+
+    def probe():
+        nonlocal status
+        try:
+            res = runner([str(ctl), "status", "--json"], capture_output=True, text=True, timeout=5, check=False)
+            status = json.loads(res.stdout or "{}")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            status = {}
+        if not isinstance(status, dict):
+            status = {}
+        return status.get("state") == "ready"
+
+    if probe():
+        return ctl, None
+    if start and not status.get("broker_socket_present"):  # installed but not running: start it once
+        runner(["/usr/bin/open", "-g", str(app)], capture_output=True, timeout=10, check=False)
+        deadline = clock() + wait
+        while clock() < deadline:
+            nap(0.2)
+            if probe():
+                return ctl, None
+    return None, f"app not ready ({status.get('state', 'unknown')})"
+
+
 def run(kind, args):
     os.umask(0o077)
     cfg = load(strict=False)  # an invalid entry for another lane must not stop this one
@@ -73,6 +107,17 @@ def run(kind, args):
         command = python("ssh-mcp-client.py") + [remote["ssh_host"], remote_bin, *args[2:]]
     elif kind == "desktop" and not args:
         run_pruner("peekaboo")
+        native = None
+        if cfg.get("desktop_engine", "peekaboo") == "native":
+            native, reason = native_desktop_ready(paths)
+            if not native:
+                print(f"mac-control-lanes: native desktop app unavailable ({reason}); using Peekaboo", file=sys.stderr)
+        if native:
+            command = python("serialized-mcp.py") + [
+                "desktop-native", "--native", "--",
+                str(native), "mcp", "--lane", "desktop", "--surface", "compact", "--engine", "native",
+            ]
+            os.execv(command[0], command)
         mode_flag = "--peekaboo" if cfg.get("allow_foreground", True) else "--peekaboo-background"
         # The backend is started lazily (and again after each idle stop) through "desktop-backend",
         # so the bridge check below runs at every start, not once per client session.

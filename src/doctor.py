@@ -114,6 +114,19 @@ def check_helper(
         )
 
 
+def check_native_app(paths, ready_fn=None):
+    """Report the Mac Control Lanes app without starting it; the desktop lane falls back to Peekaboo meanwhile."""
+    if ready_fn is None:
+        import launch
+        ready_fn = launch.native_desktop_ready
+    ctl, reason = ready_fn(paths, start=False)
+    if ctl:
+        print("OK   Mac Control Lanes app ready (native desktop lane)")
+        return True
+    print(f"WARN Mac Control Lanes app {reason}; the desktop lane uses Peekaboo until it is ready")
+    return False
+
+
 def broker_approval(state_path, chrome):
     try:
         fd = os.open(state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -298,6 +311,8 @@ def main():
             print(f"INFO SSH lane {key} configured (no connection attempted)")
     if desktop:
         check_helper()
+        if cfg.get("desktop_engine", "peekaboo") == "native":
+            check_native_app(paths)
     else:
         print("INFO Lanes Helper skipped (browser-only mode)")
     if LAUNCHD_PLIST.is_file():
