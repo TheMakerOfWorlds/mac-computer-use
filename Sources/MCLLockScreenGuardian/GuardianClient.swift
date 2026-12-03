@@ -8,13 +8,12 @@ import Security
 // MARK: - Configuration
 
 struct ArmConfiguration: Sendable {
-    static let defaultTeamID = "UM4CN52CZP"
-
     var socketPath: String
     var leaseID: String
     var brokerPID: pid_t
     var watchdogFD: Int32
-    var expectedTeam: String = ArmConfiguration.defaultTeamID
+    /// Expected Developer ID team of the broker. Defaults to this guardian's own code signature team at runtime.
+    var expectedTeam: String? = nil
     var expectedBrokerID: String = MCLConstants.defaultBundleID
     var allowAdHoc = false
     /// Development only: pinned CDHash of the ad-hoc signed broker. Defaults to the CDHash of the parent process
@@ -399,29 +398,25 @@ final class GuardianClient {
     }
 
     private func makeVerifier() throws -> PeerCodeSignatureVerifier {
+        let team = configuration.expectedTeam ?? CodeSignatureIdentity.current()?.teamID
         var cdhash: Data?
         if configuration.allowAdHoc {
             cdhash = configuration.expectedBrokerCDHash ?? Self.codeDirectoryHash(ofPID: configuration.brokerPID)
             guard cdhash?.count == 20 else {
                 throw GuardianConnection.ConnectError.verification("cannot determine the ad-hoc broker CDHash")
             }
+        } else {
+            guard let team, CodeSignatureIdentity.isValidTeamID(team) else {
+                throw GuardianConnection.ConnectError.verification("cannot determine expected signing team from running code signature")
+            }
         }
         return try PeerCodeSignatureVerifier(
-            identifier: configuration.expectedBrokerID, teamID: configuration.expectedTeam, allowedUIDs: [getuid()],
+            identifier: configuration.expectedBrokerID, teamID: team, allowedUIDs: [getuid()],
             allowAdHocForDevelopment: configuration.allowAdHoc, developmentCDHash: cdhash)
     }
 
     static func codeDirectoryHash(ofPID pid: pid_t) -> Data? {
-        var code: SecCode?
-        let attributes = [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary
-        guard SecCodeCopyGuestWithAttributes(nil, attributes, SecCSFlags(), &code) == errSecSuccess, let code else { return nil }
-        var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode) == errSecSuccess, let staticCode else { return nil }
-        var information: CFDictionary?
-        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(), &information) == errSecSuccess,
-            let dictionary = information as? [String: Any],
-            let hash = dictionary[kSecCodeInfoUnique as String] as? Data, hash.count == 20
-        else { return nil }
+        guard let hash = CodeSignatureIdentity.of(pid: pid)?.cdhash, hash.count == 20 else { return nil }
         return hash
     }
 

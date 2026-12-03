@@ -156,4 +156,66 @@ private func dictionary(_ data: Data) throws -> [String: Any] {
             try backup.verifiedOriginal(current: stockScreensaver, osBuild: "TEST1")
         }
     }
+
+    @Test func installRollbackKeepsBackupUnlessScreensaverRestoredIdentically() throws {
+        let (updated, _) = try AuthorizationDBTransform.apply(toScreensaverPlistData: stockScreensaver)
+        struct SimulatedError: Error {}
+
+        func makeBackupDir() throws -> URL {
+            let dir = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("mcl-rollback-\(UUID().uuidString)")
+            try AuthorizationDBBackup(directory: dir).capture(original: stockScreensaver, expectedCurrent: updated, osBuild: "TEST1")
+            return dir
+        }
+
+        // 1. Restore write throws -> backup MUST be kept and reported.
+        let dir1 = try makeBackupDir()
+        defer { try? FileManager.default.removeItem(at: dir1) }
+        let failedWrite = AuthorizationDBInstallRollback.rollback(
+            original: stockScreensaver, wroteScreensaver: true, wroteSubrule: true, copiedPlugin: true,
+            backupPath: dir1.path,
+            writeScreensaver: { _ in throw SimulatedError() },
+            readScreensaver: { updated },
+            removeSubrule: {}, removePlugin: {},
+            removeBackup: { try? FileManager.default.removeItem(at: dir1) }
+        )
+        #expect(failedWrite.backupKept)
+        #expect(failedWrite.backupPath == dir1.path)
+        #expect(failedWrite.restoreError != nil)
+        #expect(FileManager.default.fileExists(atPath: dir1.appendingPathComponent("screensaver-baseline.json").path))
+
+        // 2. Restore write succeeds, but read-back still has the applied rule -> backup MUST be kept.
+        let dir2 = try makeBackupDir()
+        defer { try? FileManager.default.removeItem(at: dir2) }
+        let mismatchReadBack = AuthorizationDBInstallRollback.rollback(
+            original: stockScreensaver, wroteScreensaver: true, wroteSubrule: true, copiedPlugin: true,
+            backupPath: dir2.path,
+            writeScreensaver: { _ in },
+            readScreensaver: { updated },
+            removeSubrule: {}, removePlugin: {},
+            removeBackup: { try? FileManager.default.removeItem(at: dir2) }
+        )
+        #expect(mismatchReadBack.backupKept)
+        #expect(mismatchReadBack.backupPath == dir2.path)
+        #expect(mismatchReadBack.restoreError != nil)
+        #expect(FileManager.default.fileExists(atPath: dir2.appendingPathComponent("screensaver-baseline.json").path))
+
+        // 3. Restore write succeeds and read-back matches original (ignoring volatile authd keys) -> backup removed.
+        let dir3 = try makeBackupDir()
+        defer { try? FileManager.default.removeItem(at: dir3) }
+        var restoredWithBumpedMetadata = try dictionary(stockScreensaver)
+        restoredWithBumpedMetadata["modified"] = 900_000_000.0
+        restoredWithBumpedMetadata["version"] = 2
+        let readBackData = try plist(restoredWithBumpedMetadata)
+        let verifiedRestore = AuthorizationDBInstallRollback.rollback(
+            original: stockScreensaver, wroteScreensaver: true, wroteSubrule: true, copiedPlugin: true,
+            backupPath: dir3.path,
+            writeScreensaver: { _ in },
+            readScreensaver: { readBackData },
+            removeSubrule: {}, removePlugin: {},
+            removeBackup: { try? FileManager.default.removeItem(at: dir3) }
+        )
+        #expect(!verifiedRestore.backupKept)
+        #expect(verifiedRestore.restoreError == nil)
+        #expect(!FileManager.default.fileExists(atPath: dir3.path))
+    }
 }

@@ -60,7 +60,7 @@ authorization database. Run it only when the Mac's owner has explicitly agreed,
 on a dedicated test Mac or VM with **no real data**, with a second admin
 account and a recovery path (local password known, FileVault recovery key or
 Recovery OS access) in hand. Use a release, notarized, Developer ID
-(`UM4CN52CZP`) build. An ad-hoc dev build's plug-in only checks the broker's
+build. An ad-hoc dev build's plug-in only checks the broker's
 signing identifier, offers no code-identity protection, and must not be
 installed outside a throwaway VM.
 

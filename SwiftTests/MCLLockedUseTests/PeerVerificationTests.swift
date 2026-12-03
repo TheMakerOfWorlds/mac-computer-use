@@ -75,4 +75,19 @@ import Testing
         let live = try PeerCodeSignatureVerifier(identifier: "com.example.untrusted", teamID: "ABCDE12345", allowedUIDs: [geteuid()])
         #expect(throws: PeerCodeSignatureVerifier.VerificationError.invalidSignature) { try live.verify(socket: peer) }
     }
+
+    @Test func adHocVerifierAllowsNilTeamWithPinnedCDHashAndRejectsWithoutAdHoc() throws {
+        let hash = Data(repeating: 0xAB, count: 20)
+        let adhoc = try PeerCodeSignatureVerifier(
+            identifier: "com.example.dev", teamID: nil, allowedUIDs: [geteuid()],
+            allowAdHocForDevelopment: true, developmentCDHash: hash
+        )
+        #expect(adhoc.allowAdHocForDevelopment && adhoc.teamID == nil)
+        #expect(throws: PeerCodeSignatureVerifier.VerificationError.invalidIdentity) {
+            try PeerCodeSignatureVerifier(identifier: "com.example.dev", teamID: nil, allowedUIDs: [geteuid()])
+        }
+        #expect(CodeSignatureIdentity.isValidTeamID("ABCDE12345"))
+        #expect(!CodeSignatureIdentity.isValidTeamID("short"))
+        #expect(!CodeSignatureIdentity.isValidTeamID("lowercase1"))
+    }
 }

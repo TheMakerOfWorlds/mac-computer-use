@@ -18,7 +18,6 @@ enum LockedUseOperation: Equatable {
 }
 
 struct LockedUseTool {
-    static let releaseTeamID = "UM4CN52CZP"
     static let supportDirectory = "/Library/Application Support/MacControlLanes"
     static let backupDirectory = supportDirectory + "/authdb-backup"
     static let backupFiles = ["screensaver-baseline.json", "expected-screensaver.plist", "restored-screensaver.plist"]
@@ -156,8 +155,9 @@ struct LockedUseTool {
     struct Signature: Equatable {
         var valid = false, adhoc = false
         var teamID: String?, identifier: String?, cdhash: Data?
-        var isRelease: Bool {
-            valid && !adhoc && teamID == LockedUseTool.releaseTeamID
+        func isRelease(matchingTeam expectedTeam: String?) -> Bool {
+            guard let expectedTeam, CodeSignatureIdentity.isValidTeamID(expectedTeam) else { return false }
+            return valid && !adhoc && teamID == expectedTeam
                 && [MCLConstants.defaultBundleID, MCLConstants.devBundleID].map { $0 + "." + MCLConstants.authPluginIdentifierSuffix }.contains(identifier ?? "")
         }
         var summary: String {
@@ -165,6 +165,13 @@ struct LockedUseTool {
             if adhoc { return "ad-hoc (no Developer ID), identifier \(identifier ?? "?")" }
             return "Developer ID team \(teamID ?? "?"), identifier \(identifier ?? "?")"
         }
+    }
+
+    static func expectedReleaseTeamID() -> String? {
+        guard let selfIdentity = CodeSignatureIdentity.current(), !selfIdentity.isAdHoc,
+              let team = selfIdentity.teamID, CodeSignatureIdentity.isValidTeamID(team)
+        else { return nil }
+        return team
     }
 
     var pluginSource: URL {
@@ -225,23 +232,25 @@ struct LockedUseTool {
             // Fail closed: a rule another product already wrapped (or any non-stock shape) is never rewritten.
             blockers.append("system.login.screensaver has an unsupported shape (\(error); current rule: \(Self.ruleDescription(live))\(Self.threshold(live))). Only the stock single-delegate rule is modified; remove the other unlock integration first.")
         }
+        let expectedTeam = Self.expectedReleaseTeamID()
+        let expectedTeamLabel = expectedTeam.map { "Developer ID team \($0)" } ?? "the running app's Developer ID team"
         print("Plug-in source: \(source.path)")
         print("  signature: \(present ? signature.summary : "NOT FOUND")")
         if !present { blockers.append("The bundled MCLAuthorizationPlugin.bundle was not found at \(source.path).") }
         else if !signature.valid { blockers.append("The plug-in signature does not verify (codesign --verify --strict). Unsigned plug-ins are never installed.") }
-        else if !signature.isRelease {
+        else if !signature.isRelease(matchingTeam: expectedTeam) {
             if allowAdHoc {
                 print("""
 
                 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-                !! INSECURE: installing a plug-in that is NOT signed with Developer ID team \(Self.releaseTeamID).
+                !! INSECURE: installing a plug-in that is NOT signed with \(expectedTeamLabel).
                 !! Ad-hoc code has no verifiable identity: anything that can replace the broker or the
                 !! guardian on this Mac could unlock it. Never do this on a Mac with real data.
                 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
                 """)
             } else {
-                blockers.append("The plug-in is not signed with Developer ID team \(Self.releaseTeamID) (\(signature.summary)). Refusing; pass --i-understand-adhoc-is-insecure only on a disposable test Mac.")
+                blockers.append("The plug-in is not signed with \(expectedTeamLabel) (\(signature.summary)). Refusing; pass --i-understand-adhoc-is-insecure only on a disposable test Mac.")
             }
         }
         print("")
@@ -297,10 +306,21 @@ struct LockedUseTool {
             }
         } catch {
             fail("Install failed: \(error). Rolling back.")
-            if wroteScreensaver { try? Self.writeRight(AuthorizationDBTransform.rightName, live) }
-            if wroteSubrule { _ = try? Self.execute(Self.security, ["authorizationdb", "remove", MCLConstants.lockedUseSubruleName]) }
-            if copied { try? removeTree(MCLConstants.authPluginInstallPath) }
-            removeBackup()
+            let outcome = AuthorizationDBInstallRollback.rollback(
+                original: live,
+                wroteScreensaver: wroteScreensaver,
+                wroteSubrule: wroteSubrule,
+                copiedPlugin: copied,
+                backupPath: Self.backupDirectory,
+                writeScreensaver: { try Self.writeRight(AuthorizationDBTransform.rightName, $0) },
+                readScreensaver: { try Self.readRight(AuthorizationDBTransform.rightName) },
+                removeSubrule: { _ = try Self.execute(Self.security, ["authorizationdb", "remove", MCLConstants.lockedUseSubruleName]) },
+                removePlugin: { try removeTree(MCLConstants.authPluginInstallPath) },
+                removeBackup: { removeBackup() }
+            )
+            if outcome.backupKept {
+                fail("Rollback could not verify restore of \(AuthorizationDBTransform.rightName) (\(outcome.restoreError ?? "unknown error")). Keeping backup at \(outcome.backupPath).")
+            }
             return 1
         }
         print("Installed. Locked use is still OFF: run lanesctl locked-use enable as \(owner.name) (or use the menu bar) to turn it on.")

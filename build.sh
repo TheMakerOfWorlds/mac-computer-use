@@ -18,12 +18,41 @@ build=${BUILD_NUMBER:-$(cat "$root/packaging/BUILD_NUMBER")}
 [[ $build =~ ^[1-9][0-9]{0,3}$ ]] || fail 'Expected integer BUILD_NUMBER from 1 to 9999.'
 name=MacControlLanes
 id=com.mac-control-lanes.app
-commit=$(git -C "$root" rev-parse --verify 'HEAD^{commit}')
-tree=$(git -C "$root" status --porcelain --untracked-files=normal)
-dirty=false; [[ -z $tree ]] || dirty=true
+use_git_commit=true
+if [[ -n ${MCL_BUILD_COMMIT:-} ]]; then
+  [[ $MCL_BUILD_COMMIT =~ ^[0-9a-fA-F]{40}$ ]] || fail 'MCL_BUILD_COMMIT must be a 40-character hex commit SHA.'
+  commit=$(printf '%s' "$MCL_BUILD_COMMIT" | tr 'A-F' 'a-f')
+  dirty=false
+  use_git_commit=false
+else
+  commit=$(git -C "$root" rev-parse --verify 'HEAD^{commit}')
+  tree=$(git -C "$root" status --porcelain --untracked-files=normal)
+  dirty=false; [[ -z $tree ]] || dirty=true
+fi
+derive_team_id() {
+  local id_str=$1
+  local found=''
+  if [[ -n $id_str && $id_str != - ]]; then
+    if [[ $id_str =~ \(([A-Z0-9]{10})\)[[:space:]]*$ ]]; then
+      found=${BASH_REMATCH[1]}
+    else
+      local kc_args=()
+      if [[ -n ${SIGNING_KEYCHAIN:-} ]]; then kc_args=("$SIGNING_KEYCHAIN"); fi
+      local pem
+      pem=$(/usr/bin/security find-certificate -c "$id_str" -p "${kc_args[@]}" 2>/dev/null || true)
+      if [[ -n $pem ]]; then
+        local subj
+        subj=$(printf '%s\n' "$pem" | /usr/bin/openssl x509 -noout -subject -nameopt RFC2253 2>/dev/null || true)
+        if [[ $subj =~ OU=([A-Z0-9]{10})(,|$) ]]; then
+          found=${BASH_REMATCH[1]}
+        fi
+      fi
+    fi
+  fi
+  printf '%s' "$found"
+}
 if [[ $mode == release ]]; then
   [[ -n ${SIGNING_IDENTITY:-} && $SIGNING_IDENTITY != - ]] || fail 'Release requires a Developer ID Application SIGNING_IDENTITY; ad-hoc is forbidden.'
-  [[ ${TEAM_ID:-} =~ ^[A-Z0-9]{10}$ ]] || fail 'Release requires a ten-character TEAM_ID.'
   [[ $dirty == false ]] || fail 'Release requires a clean Git worktree.'
   config=${CONFIGURATION:-release}
   [[ $config == release ]] || fail 'Release signing requires CONFIGURATION=release.'
@@ -33,12 +62,16 @@ else
   config=${CONFIGURATION:-debug}
   # Dev builds are ad-hoc unless a Developer ID identity is explicitly provided.
   sign_id=${SIGNING_IDENTITY:--}
-  if [[ $sign_id != - ]]; then
-    [[ ${TEAM_ID:-} =~ ^[A-Z0-9]{10}$ ]] || fail 'A Developer ID dev build requires a ten-character TEAM_ID.'
-  fi
 fi
-team=${TEAM_ID:-UM4CN52CZP}
-[[ $team =~ ^[A-Z0-9]{10}$ ]] || fail 'TEAM_ID must be ten uppercase letters or digits.'
+if [[ -n ${TEAM_ID:-} ]]; then
+  [[ $TEAM_ID =~ ^[A-Z0-9]{10}$ ]] || fail 'TEAM_ID must be ten uppercase letters or digits.'
+  team=$TEAM_ID
+elif [[ $sign_id != - ]]; then
+  team=$(derive_team_id "$sign_id")
+  [[ $team =~ ^[A-Z0-9]{10}$ ]] || fail 'Could not derive a ten-character TEAM_ID from SIGNING_IDENTITY; set TEAM_ID explicitly.'
+else
+  team=''
+fi
 if [[ $sign_id == - ]]; then
   sign=(--sign - --timestamp=none)
 else
@@ -79,8 +112,11 @@ for product in "${products[@]}"; do
   /usr/bin/python3 -IB "$audit" clean-rpaths "$destination"
 done
 # Authorization plug-in: a pure C/Obj-C MH_BUNDLE (no Swift runtime, no AppKit), shipped inert.
-plugin_defines=(-DMCL_EXPECTED_TEAM_ID="\"$team\"" -DMCL_EXPECTED_BROKER_ID="\"$id\"")
-if [[ $sign_id == - ]]; then plugin_defines+=(-DMCL_ALLOW_ADHOC_PEER=1); fi
+if [[ $sign_id == - ]]; then
+  plugin_defines=(-DMCL_EXPECTED_BROKER_ID="\"$id\"" -DMCL_ALLOW_ADHOC_PEER=1)
+else
+  plugin_defines=(-DMCL_EXPECTED_TEAM_ID="\"$team\"" -DMCL_EXPECTED_BROKER_ID="\"$id\"")
+fi
 mkdir -p "$scratch/authplugin"
 xcrun --sdk macosx clang -arch "$arch" -mmacosx-version-min=15.0 -fobjc-arc -O2 -Wall -Wextra -Werror -fvisibility=hidden -bundle \
   "${plugin_defines[@]}" -Wl,-exported_symbol,_AuthorizationPluginCreate \
@@ -135,10 +171,12 @@ if [[ $mode == dev && $sign_id != - ]]; then
   done
 fi
 if [[ $mode == release ]]; then
-  WITH_VM="$vm" "$root/scripts/v2/verify-release-code.sh" "$app"
-  end_commit=$(git -C "$root" rev-parse HEAD)
-  end_tree=$(git -C "$root" status --porcelain --untracked-files=normal)
-  [[ $end_commit == "$commit" && -z $end_tree ]] || fail 'Source changed during release build.'
+  TEAM_ID="$team" WITH_VM="$vm" "$root/scripts/v2/verify-release-code.sh" "$app"
+  if [[ $use_git_commit == true ]]; then
+    end_commit=$(git -C "$root" rev-parse HEAD)
+    end_tree=$(git -C "$root" status --porcelain --untracked-files=normal)
+    [[ $end_commit == "$commit" && -z $end_tree ]] || fail 'Source changed during release build.'
+  fi
 fi
 /usr/bin/python3 -IB "$audit" manifest "$app" "$arch" "$vm" "$commit" "$dirty" "$config" "$(xcrun swift --version)" > "$stage/manifest.json"
 rm -rf -- "$out/$name.app"
