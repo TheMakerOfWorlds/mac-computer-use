@@ -191,7 +191,7 @@ class NativeDesktopTest(unittest.TestCase):
         (root / ".release-sha").write_text("a" * 40 + "\n")
         return root
 
-    def test_native_app_build_is_opt_in_and_needs_swift6_and_developer_id(self):
+    def test_native_app_build_is_opt_in_and_needs_swift61_and_developer_id(self):
         root = self._fake_sources()
         kwargs = dict(root=root, app_path=self.app, data_dir=self.home / "data")
         self.assertIn("not native", install.install_native_app({}, runner=lambda *a, **k: self.fail("ran"), **kwargs)["skipped"])
@@ -207,7 +207,13 @@ class NativeDesktopTest(unittest.TestCase):
 
         res = install.install_native_app({"desktop_engine": "native"},
                                          runner=runner_for("Apple Swift version 5.10 (swiftlang-5.10)", ""), **kwargs)
-        self.assertIn("Swift 6", res["skipped"])
+        self.assertIn("Swift 6.1", res["skipped"])
+        res = install.install_native_app({"desktop_engine": "native"},
+                                         runner=runner_for("Apple Swift version 6.0.3 (swiftlang-6.0.3.1.10)", ""), **kwargs)
+        self.assertIn("Swift 6.1", res["skipped"])
+        res = install.install_native_app({"desktop_engine": "native"},
+                                         runner=runner_for("Apple Swift version 6.1.2 (swiftlang-6.1.2.1.2)", ""), **kwargs)
+        self.assertIn("Developer ID", res["skipped"])
         res = install.install_native_app({"desktop_engine": "native"},
                                          runner=runner_for("Apple Swift version 6.4.2", '  1) ABC "Apple Development: X"\n'), **kwargs)
         self.assertIn("Developer ID", res["skipped"])

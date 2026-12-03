@@ -88,7 +88,8 @@ public actor CompactBrowserEngine: BrowserEngineProtocol {
             case "browser_act": return try await act(args, tab, session)
             case "browser_screenshot":
                 guard args["force"] == nil || args["force"]?.boolValue != nil else { throw failure(.invalidRequest) }
-                let binding = try args["ref"].map { try resolve($0, tab, session) }
+                var binding: BrowserNodeBinding?
+                if let ref = args["ref"] { binding = try resolve(ref, tab, session) }  // no closure: Swift 6.1 treats it as sending `session`
                 if let binding { try await session.backend.validate(binding: binding, action: nil) }
                 let force = args["force"] == .bool(true)
                 let intent: BrowserCaptureIntent = binding != nil ? .detail : force ? .nativeViewport : .overview

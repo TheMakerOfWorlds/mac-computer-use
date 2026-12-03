@@ -175,7 +175,9 @@ public final class VsockAuthChannel: Sendable {
                 try stream.writePacket(local, limit: 32)
             }
             let shared = try ephemeral.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: remote))
-            let transcript = Data("mcl-vsock/2\0\(laneID)\0".utf8) + (isHost ? own + peer + local + remote : peer + own + remote + local)
+            // Built step by step: older Swift 6 compilers time out type-checking the single expression.
+            var transcript = Data("mcl-vsock/2\0\(laneID)\0".utf8)
+            for part: Data in isHost ? [own, peer, local, remote] : [peer, own, remote, local] { transcript.append(part) }
             let hostProof = Data("host\0".utf8) + transcript
             let guestProof = Data("guest\0".utf8) + transcript
             func verify(_ message: Data) throws {

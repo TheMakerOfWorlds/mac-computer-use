@@ -368,13 +368,16 @@ def native_source_hash(root=None):
     return h.hexdigest()
 
 
-def _swift_major(runner=subprocess.run):
+NATIVE_MIN_SWIFT = (6, 1)  # oldest toolchain verified to build the app (Command Line Tools / Xcode 16.3+)
+
+
+def _swift_version(runner=subprocess.run):
     try:
         out = runner(["/usr/bin/xcrun", "swift", "--version"], capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
-    match = re.search(r"Swift version (\d+)\.", (out.stdout or "") + (out.stderr or ""))
-    return int(match.group(1)) if match else None
+    match = re.search(r"Swift version (\d+)\.(\d+)", (out.stdout or "") + (out.stderr or ""))
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def _developer_id_identity(runner=subprocess.run):
@@ -404,9 +407,9 @@ def install_native_app(cfg=None, *, runner=subprocess.run, root=None, app_path=N
     current = native_source_hash(root)
     if app.is_dir() and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == current:
         return {"installed": True, "rebuilt": False}
-    major = _swift_major(runner)
-    if major is None or major < 6:
-        return {"installed": app.is_dir(), "skipped": "needs a Swift 6 toolchain (Xcode or Command Line Tools 16+)"}
+    swift = _swift_version(runner)
+    if swift is None or swift < NATIVE_MIN_SWIFT:
+        return {"installed": app.is_dir(), "skipped": "needs Swift 6.1 or newer (Command Line Tools or Xcode 16.3+)"}
     identity = _developer_id_identity(runner)
     if not identity:
         return {"installed": app.is_dir(), "skipped": "needs a Developer ID Application signing identity"}

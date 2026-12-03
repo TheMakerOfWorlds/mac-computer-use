@@ -56,6 +56,14 @@ struct BrokerSnapshot: Sendable {
     var vm: VMLifecycleState = .notConfigured
     fileprivate var activity = ActivityRing()
     var recentActivity: [BrokerActivity] { activity.chronological }
+
+    // Explicit, because older Swift 6 compilers make the memberwise initializer fileprivate (the `activity` ring is).
+    init(isPaused: Bool = false, pairedClients: Int = 0, allowForegroundDefault: Bool = true, role: BrokerRole) {
+        self.isPaused = isPaused
+        self.pairedClients = pairedClients
+        self.allowForegroundDefault = allowForegroundDefault
+        self.role = role
+    }
 }
 
 @MainActor @Observable

@@ -338,7 +338,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                     try login.register()
                     if login.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
                 } else {
-                    try await login.unregister()
+                    nonisolated(unsafe) let service = login  // SMAppService is thread-safe; older Swift 6 compilers reject sending it
+                    try await service.unregister()
                 }
             } catch {
                 let alert = NSAlert()

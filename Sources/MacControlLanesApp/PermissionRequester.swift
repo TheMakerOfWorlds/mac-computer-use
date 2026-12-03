@@ -280,7 +280,7 @@ final class PermissionRequester {
     }
 
     private func startScreenRecordingRegistrationProbe() {
-        let probe = Task { _ = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) }
+        let probe = Task.detached { _ = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true) }  // result stays off the main actor
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(3))
             probe.cancel()
