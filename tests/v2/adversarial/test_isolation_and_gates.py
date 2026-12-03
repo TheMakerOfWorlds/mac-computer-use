@@ -80,15 +80,15 @@ class NativeProbe(unittest.TestCase):
         shutil.copyfile(FIXTURES / cls.fixture, probe / "Fixture.swift")
         sources = ((ROOT / cls.module).glob("*.swift") if cls.module else (ROOT / path for path in cls.sources))
         for source in sorted(sources):
-            if source.name != "main.swift":
+            if source.name != "main.swift" and "\n@main" not in "\n" + source.read_text(encoding="utf-8"):  # the probe has its own entry point
                 shutil.copyfile(source, probe / source.name)
         targets = ['.target(name: "MCLContracts")']
-        for dependency in cls.dependencies:
+        for index, dependency in enumerate(cls.dependencies):  # each may import the ones listed before it
             destination = cls.root / "Sources" / dependency
             destination.mkdir()
             for source in (ROOT / "Sources" / dependency).glob("*.swift"):
                 shutil.copyfile(source, destination / source.name)
-            targets.append(f'.target(name: "{dependency}", dependencies: ["MCLContracts"])')
+            targets.append(f'.target(name: "{dependency}", dependencies: {json.dumps(["MCLContracts", *cls.dependencies[:index]])})')
         dependencies = json.dumps(["MCLContracts", *cls.dependencies])
         targets.append(f'.executableTarget(name: "Probe", dependencies: {dependencies})')
         (cls.root / "Package.swift").write_text(
@@ -141,6 +141,7 @@ class SocketIsolationTests(NativeProbe):
 class DesktopIsolationTests(NativeProbe):
     fixture = "desktop_gates.swift"
     module = "Sources/MCLDesktopInput"
+    dependencies = ("MCLRouting", "MCLDesktopObserve")
     sources = ("Sources/MCLDesktopInput/DesktopInputService.swift", "Sources/MCLDesktopInput/Verification.swift")
 
     def test_strict_mode_refuses_foreground_with_or_without_a_grant(self):
