@@ -1,5 +1,6 @@
 import CoreGraphics
 import MCLContracts
+import Synchronization
 import Testing
 @testable import MCLDesktopObserve
 
@@ -177,5 +178,84 @@ import Testing
         let first = try await service.observeWindow(windowHandle: token, context: fixtureContext)
         let menu = try await service.observeWindow(windowHandle: token, surface: "menu", sinceReceipt: first.structuredContent?["receipt"]?.stringValue, context: fixtureContext)
         #expect(menu.structuredContent?["mode"] == .string("full"))
+    }
+
+    @Test(arguments: ["com.microsoft.VSCode", "com.tinyspeck.slackmacgap", "com.hnc.Discord", "com.anthropic.claudefordesktop"])
+    func electronAppsEnableAXOncePerProcessAndInvalidateOnRestart(_ bundleID: String) async throws {
+        let startMicros = Mutex<UInt64>(1_000_000)
+        let applyCalls = Mutex<[pid_t]>([])
+        let shouldSucceed = Mutex<Bool>(true)
+        let enabler = ProcessAXEnabler(
+            isTrusted: { true },
+            startTime: { pid in pid == 42 ? startMicros.withLock { $0 } : nil },
+            applyAttributes: { pid in
+                applyCalls.withLock { $0.append(pid) }
+                let ok = shouldSucceed.withLock { $0 }
+                return (manual: ok, enhanced: ok)
+            },
+            isEligible: { _ in true }
+        )
+        let backend = FixtureBackend(FixtureTree([0: TreeRow(role: "AXWindow", title: "Electron", children: [1]),
+                                                  1: TreeRow(role: "AXWebArea", title: "App")]))
+        backend.state.withLock {
+            $0.rows = [WindowDescriptor(handle: "", windowID: 99,
+                                        process: ProcessIdentity(pid: 42, startTimeMicros: 1_000_000, bundleID: bundleID),
+                                        title: "Electron", bounds: RectValue(x: 0, y: 0, width: 800, height: 600),
+                                        documentID: "doc:1", generation: 1)]
+        }
+        let service = DesktopObserverService(
+            context: fixtureContext,
+            projector: FixtureProjector(),
+            oracle: SessionOracle { backend.state.withLock { $0.evidence } },
+            permissions: PermissionProbe { backend.state.withLock { $0.grants } },
+            backend: backend,
+            axEnabler: enabler
+        )
+        let token = try #require(try await service.listWindows(appBundleID: bundleID).first?.handle)
+        _ = try await service.observeWindow(windowHandle: token, context: fixtureContext)
+        #expect(applyCalls.withLock { $0 } == [42])
+        // Second observe on the same running PID must use the cache.
+        _ = try await service.observeWindow(windowHandle: token, context: fixtureContext)
+        #expect(applyCalls.withLock { $0 } == [42])
+
+        // Process restarts on the same PID with a new start time -> cache must invalidate and re-apply.
+        startMicros.withLock { $0 = 2_000_000 }
+        backend.state.withLock {
+            $0.rows = [WindowDescriptor(handle: "", windowID: 99,
+                                        process: ProcessIdentity(pid: 42, startTimeMicros: 2_000_000, bundleID: bundleID),
+                                        title: "Electron", bounds: RectValue(x: 0, y: 0, width: 800, height: 600),
+                                        documentID: "doc:2", generation: 2)]
+        }
+        let restartedToken = try #require(try await service.listWindows(appBundleID: bundleID).first?.handle)
+        _ = try await service.observeWindow(windowHandle: restartedToken, context: fixtureContext)
+        #expect(applyCalls.withLock { $0 } == [42, 42])
+
+        // Failed enable is not cached, so a subsequent call retries.
+        shouldSucceed.withLock { $0 = false }
+        enabler.invalidate(pid: 42)
+        let failed = enabler.ensureEnabled(pid: 42)
+        #expect(!failed.enabled && !failed.cached)
+        shouldSucceed.withLock { $0 = true }
+        let retried = enabler.ensureEnabled(pid: 42)
+        #expect(retried.enabled && !retried.cached && retried.manual && retried.enhanced)
+        let cached = enabler.ensureEnabled(pid: 42)
+        #expect(cached.enabled && cached.cached)
+    }
+
+    @Test func ordinaryAppsAreNeverForcedIntoEnhancedAccessibility() {
+        let applyCalls = Mutex<Int>(0)
+        let eligibilityChecks = Mutex<Int>(0)
+        let enabler = ProcessAXEnabler(
+            isTrusted: { true },
+            startTime: { _ in 7 },
+            applyAttributes: { _ in applyCalls.withLock { $0 += 1 }; return (manual: true, enhanced: true) },
+            isEligible: { _ in eligibilityChecks.withLock { $0 += 1 }; return false }
+        )
+        let first = enabler.ensureEnabled(pid: 77)
+        #expect(!first.enabled && !first.cached)
+        let second = enabler.ensureEnabled(pid: 77)
+        #expect(!second.enabled && second.cached)
+        #expect(applyCalls.withLock { $0 } == 0)
+        #expect(eligibilityChecks.withLock { $0 } == 1)
     }
 }

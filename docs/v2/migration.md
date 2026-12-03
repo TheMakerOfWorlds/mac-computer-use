@@ -11,7 +11,7 @@ Keep v1 as the default. This bridge reads the existing TOML and chooses an engin
 ```toml
 [v2]
 engine = "native"                      # Omit or use "compat" for v1
-surface = "compat"                     # "compact" is an explicit native-only opt-in
+surface = "compact"                    # Native host accepts "compact"
 app_path = "/Applications/MacControlLanes.app" # Optional
 rollback_to_v1 = false
 

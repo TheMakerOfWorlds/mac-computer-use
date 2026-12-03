@@ -28,8 +28,10 @@
 #define MCL_ADHOC_PEER 0
 #endif
 
+#if !MCL_TESTING_BUILD && !MCL_ADHOC_PEER
 #ifndef MCL_EXPECTED_TEAM_ID
-#define MCL_EXPECTED_TEAM_ID "UM4CN52CZP"
+#error "MCL_EXPECTED_TEAM_ID must be defined for non-ad-hoc builds"
+#endif
 #endif
 #ifndef MCL_EXPECTED_BROKER_ID
 #define MCL_EXPECTED_BROKER_ID "com.mac-control-lanes.app"
@@ -111,15 +113,16 @@ static BOOL isSafeLiteral(const char *value, const char *allowed, size_t minimum
 
 static SecRequirementRef createBrokerRequirement(void) {
     const char *identifier = MCL_EXPECTED_BROKER_ID;
-    const char *team = MCL_EXPECTED_TEAM_ID;
-    if (!isSafeLiteral(identifier, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-", 1, 255) ||
-        !isSafeLiteral(team, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 10, 10))
+    if (!isSafeLiteral(identifier, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-", 1, 255))
         return NULL;
     char text[512];
 #if MCL_ADHOC_PEER
     // Development-only staging: signing identifier match without an Apple anchor.
     int written = snprintf(text, sizeof(text), "identifier \"%s\"", identifier);
 #else
+    const char *team = MCL_EXPECTED_TEAM_ID;
+    if (!isSafeLiteral(team, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 10, 10))
+        return NULL;
     int written = snprintf(text, sizeof(text),
                            "anchor apple generic and identifier \"%s\" and "
                            "certificate 1[field.1.2.840.113635.100.6.2.6] exists and "

@@ -145,18 +145,38 @@ final class BrokerState {
         return (id, token)
     }
 
-    func pairLocalCLI(config: URL) throws {
+    func pairLocalCLI(config: URL, installCredential: @MainActor (String, URL) throws -> Void = PairingStore.installLocalCredential) throws {
         guard snapshot().role == .host, !ledger.paused else { throw Self.denied }
+        let previousLedger = ledger
         let previous = ledger.localCLI, token = PairingStore.newToken(), id = UUID()
         var next = ledger
         next.clients = next.clients.filter { $0.value != previous }
         guard next.clients.count < PairingStore.maximumClients else { throw MCLError(code: .busy, message: "Pairing limit reached.") }
         next.localCLI = id; next.clients[PairingStore.digest(token)] = id
-        try PairingStore.installLocalCredential(token, config: config)
         try store.save(next)
+        do {
+            try installCredential(token, config)
+        } catch {
+            try? store.save(previousLedger)
+            throw error
+        }
         ledger = next
         for (key, context) in sessions where context.clientID == previous?.uuidString { disconnect(key) }
         publish(.paired)
+    }
+
+    /// Pairs the same user's local `lanesctl` automatically when it has no working credential, so the desktop lane
+    /// can connect without a menu click. Returns true when a new credential was installed.
+    @discardableResult
+    func ensureLocalCLIPaired(config: URL) throws -> Bool {
+        guard snapshot().role == .host, !ledger.paused else { return false }
+        let tokenURL = config.appendingPathComponent("clients/lanesctl.token")
+        if let raw = try? String(contentsOf: tokenURL, encoding: .utf8),
+           authenticate(clientID: "lanesctl", token: raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return false
+        }
+        try pairLocalCLI(config: config)
+        return true
     }
 
     func revoke(_ id: UUID? = nil) throws {

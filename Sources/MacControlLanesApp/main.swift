@@ -49,6 +49,10 @@ enum BrokerMain {
         host.start()
         defer { host.stop() }
         #endif
+        let configPath = ProcessInfo.processInfo.environment["MCL_CONFIG_DIR"] ?? NSHomeDirectory() + "/.config/mac-control-lanes"
+        if configPath.hasPrefix("/") {
+            _ = try? runtime.state.ensureLocalCLIPaired(config: URL(fileURLWithPath: configPath, isDirectory: true))
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let controller = MenuBarController(runtime: runtime, bundleID: identity.bundleID)

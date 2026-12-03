@@ -79,6 +79,14 @@ public enum AuthorizationDBTransform {
         return NSDictionary(dictionary: stripVolatile(current)).isEqual(to: stripVolatile(expected))
     }
 
+    /// True when two authorization right plists are equivalent, ignoring authd bookkeeping keys.
+    public static func rightsMatch(_ currentPlistData: Data, _ expectedPlistData: Data) -> Bool {
+        guard let current = try? parse(currentPlistData), let expected = try? parse(expectedPlistData) else {
+            return false
+        }
+        return NSDictionary(dictionary: stripVolatile(current)).isEqual(to: stripVolatile(expected))
+    }
+
     public static func diffSummary(original: Data, updated: Data, subrule: Data) -> String {
         guard let before = try? parse(original), let after = try? parse(updated), let rule = try? parse(subrule) else {
             return "authorizationdb diff unavailable: unreadable plist"
@@ -127,5 +135,60 @@ public enum AuthorizationDBTransform {
             return "{" + dictionary.keys.sorted().map { "\($0): \(render(dictionary[$0]!))" }.joined(separator: ", ") + "}"
         default: return String(describing: value)
         }
+    }
+}
+
+/// Coordinates rollback after a failed locked-use install, keeping the backup unless
+/// `system.login.screensaver` was verified restored to the original rule.
+public enum AuthorizationDBInstallRollback {
+    public struct Outcome: Equatable, Sendable {
+        public let backupKept: Bool
+        public let backupPath: String
+        public let restoreError: String?
+
+        public init(backupKept: Bool, backupPath: String, restoreError: String?) {
+            self.backupKept = backupKept
+            self.backupPath = backupPath
+            self.restoreError = restoreError
+        }
+    }
+
+    public static func rollback(
+        original: Data,
+        wroteScreensaver: Bool,
+        wroteSubrule: Bool,
+        copiedPlugin: Bool,
+        backupPath: String,
+        writeScreensaver: (Data) throws -> Void,
+        readScreensaver: () throws -> Data,
+        removeSubrule: () throws -> Void,
+        removePlugin: () throws -> Void,
+        removeBackup: () -> Void
+    ) -> Outcome {
+        var screensaverRestored = !wroteScreensaver
+        var restoreError: String?
+
+        if wroteScreensaver {
+            do {
+                try writeScreensaver(original)
+                let readBack = try readScreensaver()
+                if AuthorizationDBTransform.rightsMatch(readBack, original) {
+                    screensaverRestored = true
+                } else {
+                    restoreError = "restored \(AuthorizationDBTransform.rightName) did not match the original rule"
+                }
+            } catch {
+                restoreError = String(describing: error)
+            }
+        }
+
+        if wroteSubrule { try? removeSubrule() }
+        if copiedPlugin { try? removePlugin() }
+
+        if screensaverRestored {
+            removeBackup()
+            return Outcome(backupKept: false, backupPath: backupPath, restoreError: nil)
+        }
+        return Outcome(backupKept: true, backupPath: backupPath, restoreError: restoreError)
     }
 }

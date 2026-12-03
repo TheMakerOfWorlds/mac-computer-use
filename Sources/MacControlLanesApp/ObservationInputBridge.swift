@@ -48,6 +48,7 @@ extension ObservationRegisteringDriver {
     }
 
     private static func focusedResponder(pid: Int32, window: AXUIElement) throws -> AXUIElement {
+        ProcessAXEnabler.shared.ensureEnabled(pid: pid)
         let app = AXUIElementCreateApplication(pid)
         func element(_ owner: AXUIElement, _ attribute: String) throws -> AXUIElement {
             var raw: CFTypeRef?

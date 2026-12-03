@@ -96,9 +96,10 @@ struct LockedUseEnvironment: Sendable {
             spawnGuardian: { executable, socket, leaseID, heartbeat, onExit in
                 let brokerSigning = LockedUsePeerPolicy.selfSigning()
                 let isAdHoc = brokerSigning?.adhoc ?? true
+                let teamID = isAdHoc ? nil : brokerSigning?.teamID
                 return try LockedUseGuardianProcess.spawn(
                     executable: executable, socketPath: socket, leaseID: leaseID,
-                    brokerBundleID: bundleID, teamID: LockedUsePeerPolicy.releaseTeamID,
+                    brokerBundleID: bundleID, teamID: teamID,
                     allowAdHoc: isAdHoc, heartbeat: heartbeat, onExit: onExit)
             })
     }
@@ -615,7 +616,6 @@ struct AppleSystemPeerVerifier: PeerVerifying {
 }
 
 enum LockedUsePeerPolicy {
-    static let releaseTeamID = "UM4CN52CZP"
     static let pluginRequirement = #"anchor apple and (identifier "com.apple.authorizationhost" or identifier "com.apple.SecurityAgent")"#
     /// root (`authorizationhost`) and `_securityagent` (92).
     static let pluginUIDs: Set<uid_t> = [0, 92]
@@ -629,41 +629,26 @@ enum LockedUsePeerPolicy {
         let identifier = bundleID + "." + MCLConstants.guardianIdentifierSuffix
         guard let broker = selfSigning() else { throw PolicyError.unsignedBroker }
         if !broker.adhoc {
-            guard broker.teamID == releaseTeamID else { throw PolicyError.unexpectedTeam }
-            return (plugin, try PeerCodeSignatureVerifier(identifier: identifier, teamID: releaseTeamID, allowedUIDs: [getuid()]))
+            guard let teamID = broker.teamID, CodeSignatureIdentity.isValidTeamID(teamID) else { throw PolicyError.unexpectedTeam }
+            return (plugin, try PeerCodeSignatureVerifier(identifier: identifier, teamID: teamID, allowedUIDs: [getuid()]))
         }
         // Explicit ad-hoc development mode: only possible when the broker itself is ad-hoc, and pinned to the
         // exact cdhash of the guardian staged beside it.
         let appURL = LockedUseGuardianLocator.appBundle(for: guardianExecutable)
         guard let guardian = staticSigning(appURL), guardian.adhoc, guardian.identifier == identifier, let cdhash = guardian.cdhash
         else { throw PolicyError.guardianUnsigned }
-        return (plugin, try PeerCodeSignatureVerifier(identifier: identifier, teamID: releaseTeamID, allowedUIDs: [getuid()],
+        return (plugin, try PeerCodeSignatureVerifier(identifier: identifier, teamID: nil, allowedUIDs: [getuid()],
                                                       allowAdHocForDevelopment: true, developmentCDHash: cdhash))
     }
 
     static func selfSigning() -> Signing? {
-        var code: SecCode?
-        var staticCode: SecStaticCode?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return nil }
-        return signing(staticCode)
+        guard let identity = CodeSignatureIdentity.current() else { return nil }
+        return Signing(teamID: identity.teamID, adhoc: identity.isAdHoc, identifier: identity.identifier, cdhash: identity.cdhash)
     }
 
     static func staticSigning(_ url: URL) -> Signing? {
-        var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess, let staticCode,
-              SecStaticCodeCheckValidity(staticCode, [], nil) == errSecSuccess else { return nil }
-        return signing(staticCode)
-    }
-
-    private static func signing(_ code: SecStaticCode) -> Signing? {
-        var information: CFDictionary?
-        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
-              let info = information as? [String: Any], let flags = info[kSecCodeInfoFlags as String] as? NSNumber else { return nil }
-        return Signing(teamID: info[kSecCodeInfoTeamIdentifier as String] as? String,
-                       adhoc: SecCodeSignatureFlags(rawValue: flags.uint32Value).contains(.adhoc),
-                       identifier: info[kSecCodeInfoIdentifier as String] as? String,
-                       cdhash: info[kSecCodeInfoUnique as String] as? Data)
+        guard let identity = CodeSignatureIdentity.staticSignature(at: url) else { return nil }
+        return Signing(teamID: identity.teamID, adhoc: identity.isAdHoc, identifier: identity.identifier, cdhash: identity.cdhash)
     }
 }
 
@@ -689,7 +674,7 @@ final class LockedUseGuardianProcess: LockedUseGuardianHandle, @unchecked Sendab
 
     static func spawn(executable: URL, socketPath: String, leaseID: String,
                       brokerBundleID: String = MCLConstants.defaultBundleID,
-                      teamID: String = LockedUsePeerPolicy.releaseTeamID,
+                      teamID: String? = nil,
                       allowAdHoc: Bool = false,
                       heartbeat: DispatchTimeInterval,
                       onExit: @escaping @Sendable (pid_t) -> Void) throws -> LockedUseGuardianProcess {
@@ -725,8 +710,9 @@ final class LockedUseGuardianProcess: LockedUseGuardianHandle, @unchecked Sendab
 
         var arguments = [executable.path, "--arm", "--socket", socketPath, "--lease-id", leaseID,
                          "--broker-pid", String(getpid()), "--watchdog-fd", String(readFD),
-                         "--expected-broker-id", brokerBundleID, "--expected-team", teamID,
+                         "--expected-broker-id", brokerBundleID,
                          "--ignore-broker-synthetic-input"]
+        if let teamID { arguments.append(contentsOf: ["--expected-team", teamID]) }
         if allowAdHoc { arguments.append("--allow-adhoc") }
         let argv = arguments.map { strdup($0) }
         defer { argv.forEach { free($0) } }
