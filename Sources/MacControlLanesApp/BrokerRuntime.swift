@@ -145,15 +145,21 @@ final class BrokerState {
         return (id, token)
     }
 
-    func pairLocalCLI(config: URL) throws {
+    func pairLocalCLI(config: URL, installCredential: @MainActor (String, URL) throws -> Void = PairingStore.installLocalCredential) throws {
         guard snapshot().role == .host, !ledger.paused else { throw Self.denied }
+        let previousLedger = ledger
         let previous = ledger.localCLI, token = PairingStore.newToken(), id = UUID()
         var next = ledger
         next.clients = next.clients.filter { $0.value != previous }
         guard next.clients.count < PairingStore.maximumClients else { throw MCLError(code: .busy, message: "Pairing limit reached.") }
         next.localCLI = id; next.clients[PairingStore.digest(token)] = id
-        try PairingStore.installLocalCredential(token, config: config)
         try store.save(next)
+        do {
+            try installCredential(token, config)
+        } catch {
+            try? store.save(previousLedger)
+            throw error
+        }
         ledger = next
         for (key, context) in sessions where context.clientID == previous?.uuidString { disconnect(key) }
         publish(.paired)
