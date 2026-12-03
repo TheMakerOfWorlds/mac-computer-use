@@ -247,6 +247,9 @@ class NativeDesktopTest(unittest.TestCase):
         build = next(kw for cmd, kw in calls if cmd[0] == "/bin/bash")
         self.assertEqual(build["env"]["SIGNING_IDENTITY"], "Developer ID Application: Test Person (TEAM123456)")
         self.assertEqual(build["env"]["MCL_BUILD_COMMIT"], "a" * 40)
+        build_out = Path(next(cmd for cmd, _ in calls if cmd[0] == "/bin/bash")[-1])
+        self.assertNotIn(data, build_out.parents)  # build.sh refuses output inside the installed state
+        self.assertFalse(build_out.exists())  # build output removed
         self.assertFalse(any(c[0] == "/usr/bin/open" for c, _ in calls))  # was not running: not launched
         self.assertEqual(list(data.glob("native-build-*")), [])  # build output removed
 

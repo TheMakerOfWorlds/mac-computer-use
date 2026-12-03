@@ -390,11 +390,12 @@ def _developer_id_identity(runner=subprocess.run):
     return match.group(1) if match else None
 
 
-def install_native_app(cfg=None, *, runner=subprocess.run, root=None, app_path=None, data_dir=None):
+def install_native_app(cfg=None, *, runner=subprocess.run, root=None, app_path=None, data_dir=None, build_root=None):
     """Build and install MacControlLanes.app when the desktop lane uses the native engine.
 
     Only rebuilds when its sources change, signs with the Mac's Developer ID identity so privacy grants
-    persist, and keeps the installed app on any failure (the desktop lane then falls back to Peekaboo)."""
+    persist, and keeps the installed app on any failure (the desktop lane then falls back to Peekaboo).
+    Builds in the system temporary folder: build.sh refuses output inside the installed state."""
     cfg = cfg if cfg is not None else (load(CONFIG) if CONFIG.is_file() else {})
     if not cfg.get("desktop", True) or cfg.get("desktop_engine", "peekaboo") != "native":
         return {"installed": False, "skipped": "desktop_engine is not native"}
@@ -415,7 +416,7 @@ def install_native_app(cfg=None, *, runner=subprocess.run, root=None, app_path=N
         return {"installed": app.is_dir(), "skipped": "needs a Developer ID Application signing identity"}
     commit = (root / ".release-sha").read_text(encoding="utf-8").strip() if (root / ".release-sha").is_file() else ""
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix="native-build-", dir=data))
+    out = Path(tempfile.mkdtemp(prefix="mcl-native-build-", dir=build_root))
     try:
         env = dict(os.environ, SIGNING_IDENTITY=identity)
         if re.fullmatch(r"[0-9a-f]{40}", commit):
