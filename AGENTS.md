@@ -75,6 +75,10 @@ Fix failures yourself where possible:
 
 Skip this step for browser-only installs. Step 4's `./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. After step 4 (the installer also opens that pane and waits up to 60 s), use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
 
+### 4c. Native desktop app (optional)
+
+Only if the user asks for it: set `desktop_engine = "native"` in `~/.config/mac-control-lanes/config.toml`, re-run `./install.sh --skip-chrome-bootstrap` (needs Swift 6.1+ and a `Developer ID Application` identity; otherwise it reports the skip and the desktop lane stays on Peekaboo), then open the **MacControlLanes** menu-bar icon → **Setup & Permissions** and switch on Accessibility and Screen & System Audio Recording (ask the user to authenticate if macOS shows a password/Touch ID sheet). Verify with `./doctor.sh` (`OK   Mac Control Lanes app ready`).
+
 ## 5. Optional second Mac (SSH lanes)
 
 Ask the user whether they have a second Mac to control over SSH. If yes:
