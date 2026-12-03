@@ -32,7 +32,8 @@ import Testing
             applyAttributes: { pid in
                 applied.withLock { $0.append(pid) }
                 return (manual: true, enhanced: true)
-            }
+            },
+            isEligible: { _ in true }
         )
         let fixture = Fixture(bundle: bundleID, axEnabler: enabler)
         #expect(first(await fixture.act(fixture.args(id: "req-1")))?["outcome"] == .string("verified_effect"))

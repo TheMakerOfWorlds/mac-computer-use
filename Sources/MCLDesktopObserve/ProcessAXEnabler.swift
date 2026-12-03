@@ -27,6 +27,35 @@ public final class ProcessAXEnabler: Sendable {
         let startTimeMicros: UInt64
         let manual: Bool
         let enhanced: Bool
+        let eligible: Bool
+    }
+
+    /// Framework bundles that mark an Electron or Chromium-based app (same markers as Lanes Helper).
+    public static let electronChromiumFrameworks = [
+        "Electron Framework.framework", "Codex Framework.framework",
+        "Google Chrome Framework.framework", "Chromium Framework.framework",
+    ]
+
+    /// True when the process belongs to an Electron or Chromium-based app. Ordinary Cocoa apps are left alone:
+    /// `AXEnhancedUserInterface` can change their window behaviour, and Chromium's tree costs CPU when forced on.
+    public static func isElectronOrChromium(pid: pid_t) -> Bool {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+        var url = URL(fileURLWithPath: String(cString: buffer))
+        while url.path != "/" {
+            url.deleteLastPathComponent()
+            guard url.lastPathComponent == "Contents" else { continue }
+            let frameworks = url.appendingPathComponent("Frameworks")
+            if electronChromiumFrameworks.contains(where: {
+                FileManager.default.fileExists(atPath: frameworks.appendingPathComponent($0).path)
+            }) { return true }
+            if let plist = try? Data(contentsOf: url.appendingPathComponent("Info.plist")),
+               plist.range(of: Data("ElectronAsarIntegrity".utf8)) != nil || plist.range(of: Data("AtomApplication".utf8)) != nil {
+                return true
+            }
+            return false
+        }
+        return false
     }
 
     public static let shared = ProcessAXEnabler()
@@ -34,13 +63,16 @@ public final class ProcessAXEnabler: Sendable {
     private let isTrusted: @Sendable () -> Bool
     private let startTime: @Sendable (pid_t) -> UInt64?
     private let applyAttributes: @Sendable (pid_t) -> (manual: Bool, enhanced: Bool)
+    private let isEligible: @Sendable (pid_t) -> Bool
     private let cache = Mutex<[pid_t: CacheEntry]>([:])
 
     public init(
         isTrusted: (@Sendable () -> Bool)? = nil,
         startTime: (@Sendable (pid_t) -> UInt64?)? = nil,
-        applyAttributes: (@Sendable (pid_t) -> (manual: Bool, enhanced: Bool))? = nil
+        applyAttributes: (@Sendable (pid_t) -> (manual: Bool, enhanced: Bool))? = nil,
+        isEligible: (@Sendable (pid_t) -> Bool)? = nil
     ) {
+        self.isEligible = isEligible ?? { ProcessAXEnabler.isElectronOrChromium(pid: $0) }
         self.isTrusted = isTrusted ?? { AXIsProcessTrusted() }
         self.startTime = startTime ?? { NativeWindows.startTime($0) }
         self.applyAttributes = applyAttributes ?? { pid in
@@ -64,7 +96,11 @@ public final class ProcessAXEnabler: Sendable {
             return Result(enabled: false, cached: false, manual: false, enhanced: false)
         }
         if let entry = cache.withLock({ $0[pid] }), entry.startTimeMicros == currentStart {
-            return Result(enabled: true, cached: true, manual: entry.manual, enhanced: entry.enhanced)
+            return Result(enabled: entry.eligible, cached: true, manual: entry.manual, enhanced: entry.enhanced)
+        }
+        guard isEligible(pid) else {
+            cache.withLock { $0[pid] = CacheEntry(startTimeMicros: currentStart, manual: false, enhanced: false, eligible: false) }
+            return Result(enabled: false, cached: false, manual: false, enhanced: false)
         }
 
         let applied = applyAttributes(pid)
@@ -73,7 +109,8 @@ public final class ProcessAXEnabler: Sendable {
                 table[pid] = CacheEntry(
                     startTimeMicros: currentStart,
                     manual: applied.manual,
-                    enhanced: applied.enhanced
+                    enhanced: applied.enhanced,
+                    eligible: true
                 )
                 if table.count > 256 {
                     table = table.filter { cachedPID, entry in

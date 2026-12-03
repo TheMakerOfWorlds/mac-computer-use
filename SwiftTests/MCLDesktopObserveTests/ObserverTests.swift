@@ -192,7 +192,8 @@ import Testing
                 applyCalls.withLock { $0.append(pid) }
                 let ok = shouldSucceed.withLock { $0 }
                 return (manual: ok, enhanced: ok)
-            }
+            },
+            isEligible: { _ in true }
         )
         let backend = FixtureBackend(FixtureTree([0: TreeRow(role: "AXWindow", title: "Electron", children: [1]),
                                                   1: TreeRow(role: "AXWebArea", title: "App")]))
@@ -239,5 +240,22 @@ import Testing
         #expect(retried.enabled && !retried.cached && retried.manual && retried.enhanced)
         let cached = enabler.ensureEnabled(pid: 42)
         #expect(cached.enabled && cached.cached)
+    }
+
+    @Test func ordinaryAppsAreNeverForcedIntoEnhancedAccessibility() {
+        let applyCalls = Mutex<Int>(0)
+        let eligibilityChecks = Mutex<Int>(0)
+        let enabler = ProcessAXEnabler(
+            isTrusted: { true },
+            startTime: { _ in 7 },
+            applyAttributes: { _ in applyCalls.withLock { $0 += 1 }; return (manual: true, enhanced: true) },
+            isEligible: { _ in eligibilityChecks.withLock { $0 += 1 }; return false }
+        )
+        let first = enabler.ensureEnabled(pid: 77)
+        #expect(!first.enabled && !first.cached)
+        let second = enabler.ensureEnabled(pid: 77)
+        #expect(!second.enabled && second.cached)
+        #expect(applyCalls.withLock { $0 } == 0)
+        #expect(eligibilityChecks.withLock { $0 } == 1)
     }
 }

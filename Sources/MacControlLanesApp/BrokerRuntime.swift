@@ -165,6 +165,20 @@ final class BrokerState {
         publish(.paired)
     }
 
+    /// Pairs the same user's local `lanesctl` automatically when it has no working credential, so the desktop lane
+    /// can connect without a menu click. Returns true when a new credential was installed.
+    @discardableResult
+    func ensureLocalCLIPaired(config: URL) throws -> Bool {
+        guard snapshot().role == .host, !ledger.paused else { return false }
+        let tokenURL = config.appendingPathComponent("clients/lanesctl.token")
+        if let raw = try? String(contentsOf: tokenURL, encoding: .utf8),
+           authenticate(clientID: "lanesctl", token: raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return false
+        }
+        try pairLocalCLI(config: config)
+        return true
+    }
+
     func revoke(_ id: UUID? = nil) throws {
         if id == nil || id == ledger.localCLI { ledger.localCLI = nil }
         ledger.clients = ledger.clients.filter { id != nil && $0.value != id }

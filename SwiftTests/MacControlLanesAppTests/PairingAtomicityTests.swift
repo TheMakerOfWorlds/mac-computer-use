@@ -41,6 +41,31 @@ struct PairingAtomicityTests {
     }
 
     @MainActor
+    @Test func localCLIIsPairedAutomaticallyOnlyWhenItHasNoWorkingToken() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mcl-pair-auto-\(UUID().uuidString)", isDirectory: true)
+        let storeDir = root.appendingPathComponent("state", isDirectory: true)
+        let configDir = root.appendingPathComponent("config", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = try BrokerState(role: .host, store: try PairingStore(directory: storeDir))
+        let tokenURL = configDir.appendingPathComponent("clients/lanesctl.token")
+        func token() throws -> String { try String(contentsOf: tokenURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        #expect(try state.ensureLocalCLIPaired(config: configDir))
+        let first = try token()
+        #expect(state.authenticate(clientID: "lanesctl", token: first))
+        #expect(try !state.ensureLocalCLIPaired(config: configDir))  // working token: nothing changes
+        #expect(try token() == first)
+
+        try FileManager.default.removeItem(at: tokenURL)  // credential lost: re-paired, old token revoked
+        #expect(try state.ensureLocalCLIPaired(config: configDir))
+        #expect(try token() != first)
+        #expect(!state.authenticate(clientID: "lanesctl", token: first))
+    }
+
+    @MainActor
     @Test func failedTokenInstallRollsBackPersistedLedger() throws {
         struct TokenWriteError: Error {}
         let root = FileManager.default.temporaryDirectory
