@@ -94,11 +94,13 @@ public actor DesktopObserverService: DesktopObserverProtocol {
     /// Optional opt-in hook consulted only when the session is locked. Returning `true` means a locked-use turn
     /// was prepared; the session must still sample `.active` afterwards or the call fails exactly as before.
     private let lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)?
+    private let axEnabler: ProcessAXEnabler
 
     public init(context: SessionContext, projector: any SemanticProjectorProtocol, oracle: SessionOracle = SessionOracle(),
                 permissions: PermissionProbe = PermissionProbe(), backend: any DesktopObservationBackend = NativeDesktopObservationBackend(),
                 now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-                lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)? = nil) {
+                lockedSessionHandler: (@Sendable (SessionContext) async throws -> Bool)? = nil,
+                axEnabler: ProcessAXEnabler = .shared) {
         self.owner = context
         self.projector = projector
         self.oracle = oracle
@@ -106,6 +108,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         self.backend = backend
         self.now = now
         self.lockedSessionHandler = lockedSessionHandler
+        self.axEnabler = axEnabler
     }
 
     deinit { evidences.values.forEach { $0.lease.revoke() } }
@@ -259,6 +262,9 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         let snapshot: SemanticSnapshot?
         let bound: BoundAXScan?
         do {
+            if grants.accessibility == .granted {
+                axEnabler.ensureEnabled(process: window.process)
+            }
             if grants.accessibility == .granted, let scanner = backend as? any BoundAXScanning {
                 bound = try scanner.boundScan(window: window, surface: scope, lane: owner.laneID)
                 snapshot = bound?.snapshot

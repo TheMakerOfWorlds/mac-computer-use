@@ -1,5 +1,6 @@
 import Foundation
 import MCLContracts
+import MCLDesktopObserve
 import Synchronization
 
 @testable import MCLDesktopInput
@@ -129,7 +130,7 @@ final class MockTime: Sendable {
     let driver: MockDesktopInputDriver, time: MockTime, service: DesktopInputService, leases: ForegroundLeaseManager
     init(
         bundle: String = "com.apple.Notes", tiers: [DispatchTier] = [.accessibility, .pidQuartz, .controlledForeground],
-        implicitForeground: Bool = false
+        implicitForeground: Bool = false, axEnabler: ProcessAXEnabler = .shared
     ) {
         let driver = MockDesktopInputDriver(bundle: bundle)
         let time = MockTime()
@@ -139,7 +140,7 @@ final class MockTime: Sendable {
         self.leases = leases
         service = DesktopInputService(
             driver: driver, router: MockRouter(tiers: tiers), ledger: RequestLedger(), leases: leases,
-            allowImplicitForeground: implicitForeground, clock: time.clock
+            allowImplicitForeground: implicitForeground, clock: time.clock, axEnabler: axEnabler
         )
     }
     func context(foreground: Bool = true, clipboard: Bool = false, lane: String = "desktop") -> SessionContext {

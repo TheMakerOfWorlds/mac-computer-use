@@ -164,8 +164,9 @@ enum ExactAX {
         return unsafeBitCast(symbol, to: WindowFunction.self)
     }()
 
-    static func windows(_ pid: pid_t, query: AXQuery) throws -> [UInt32: AXUIElement] {
+    static func windows(_ pid: pid_t, query: AXQuery, axEnabler: ProcessAXEnabler = .shared) throws -> [UInt32: AXUIElement] {
         guard let lookup else { return [:] }
+        axEnabler.ensureEnabled(pid: pid)
         let app = AXUIElementCreateApplication(pid)
         let count = try query.count(app, "AXWindows")
         guard count <= 256 else { return [:] }

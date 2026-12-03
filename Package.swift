@@ -101,12 +101,12 @@ let package = Package(
         // Astra-04: Background-first 4-tier input waterfall, atomic gates, receipts, verify_state, wait_for_user
         .target(
             name: "MCLDesktopInput",
-            dependencies: ["MCLContracts"],
+            dependencies: ["MCLContracts", "MCLDesktopObserve"],
             path: "Sources/MCLDesktopInput"
         ),
         .testTarget(
             name: "MCLDesktopInputTests",
-            dependencies: ["MCLDesktopInput", "MCLContracts"],
+            dependencies: ["MCLDesktopInput", "MCLDesktopObserve", "MCLContracts"],
             path: "SwiftTests/MCLDesktopInputTests"
         ),
 

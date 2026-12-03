@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 import MCLContracts
+import MCLDesktopObserve
 
 public struct InputImageGeometry: Sendable {
     let width: Int, height: Int, crop: RectValue?, imageID: String?
@@ -99,6 +100,7 @@ public struct InputImageGeometry: Sendable {
     let launchQualified: @MainActor (String) -> Bool
     let approval: @MainActor (InputAction, InputBinding, SessionContext) -> Bool
     let spaces: (any InputSpaceAdapter)?
+    let axEnabler: ProcessAXEnabler
     struct Window {
         let target: InputTarget
         var ax: AXUIElement?
@@ -132,6 +134,7 @@ public struct InputImageGeometry: Sendable {
     public init(
         router: any AppRouterProtocol, document: DocumentHook? = nil,
         launchQualified: (@MainActor (String) -> Bool)? = nil, spaces: (any InputSpaceAdapter)? = nil,
+        axEnabler: ProcessAXEnabler = .shared,
         approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in true }
     ) {
         self.router = router
@@ -140,6 +143,7 @@ public struct InputImageGeometry: Sendable {
             !router.isProtectedSurface(bundleID: bundle, role: nil, subrole: nil, windowTitle: nil)
         }
         self.spaces = spaces ?? NativeSpaceInventory()
+        self.axEnabler = axEnabler
         self.approval = approval
     }
 
@@ -205,6 +209,7 @@ public struct InputImageGeometry: Sendable {
     }
 
     func currentAXWindow(pid: pid_t, windowID: UInt32) -> AXUIElement? {
+        axEnabler.ensureEnabled(pid: pid)
         let app = AXUIElementCreateApplication(pid)
         guard let raw = read(app, kAXWindowsAttribute) as? [AXUIElement] else { return nil }
         return raw.first { Self.windowID($0) == windowID }
@@ -389,6 +394,7 @@ public struct InputImageGeometry: Sendable {
             let proc = binding.target.process,
             identity(proc.pid) == proc, observed.isMenu || Self.windowID(observed.window) == binding.target.windowID
         else { throw failure(.staleRef) }
+        axEnabler.ensureEnabled(process: proc)
         if observed.isMenu {
             guard action.intent == .menu else { throw failure(.notApplicable) }
         } else {

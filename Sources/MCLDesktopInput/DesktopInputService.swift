@@ -1,5 +1,6 @@
 import Foundation
 import MCLContracts
+import MCLDesktopObserve
 
 public struct InputClock: Sendable {
     public let now: @Sendable () -> TimeInterval, activity: @Sendable () -> ActivitySample
@@ -18,6 +19,7 @@ public struct InputClock: Sendable {
 public actor DesktopInputService: DesktopInputProtocol {
     let driver: any DesktopInputDriverProtocol, router: any AppRouterProtocol, clock: InputClock
     let ledger: RequestLedger, leases: ForegroundLeaseManager, allowImplicitForeground: Bool
+    let axEnabler: ProcessAXEnabler
     struct EvidenceKey: Hashable {
         let scope: InputScope
         let window: String
@@ -32,7 +34,8 @@ public actor DesktopInputService: DesktopInputProtocol {
 
     public init(
         driver: any DesktopInputDriverProtocol, router: any AppRouterProtocol, ledger: RequestLedger,
-        leases: ForegroundLeaseManager? = nil, allowImplicitForeground: Bool = true, clock: InputClock = .init()
+        leases: ForegroundLeaseManager? = nil, allowImplicitForeground: Bool = true, clock: InputClock = .init(),
+        axEnabler: ProcessAXEnabler = .shared
     ) {
         self.driver = driver
         self.router = router
@@ -40,6 +43,7 @@ public actor DesktopInputService: DesktopInputProtocol {
         self.leases = leases ?? ForegroundLeaseManager(allowImplicitForeground: allowImplicitForeground)
         self.allowImplicitForeground = allowImplicitForeground
         self.clock = clock
+        self.axEnabler = axEnabler
     }
 
     public func recordIncompleteObservation(window: String, context: SessionContext) {
@@ -181,6 +185,9 @@ public actor DesktopInputService: DesktopInputProtocol {
                 try await driver.sessionCheck(context: context)
                 let binding = try await driver.resolve(receipt: base, context: context)
                 window = binding.target.handle
+                if let process = binding.target.process {
+                    axEnabler.ensureEnabled(process: process)
+                }
                 if !binding.complete { recordIncompleteObservation(window: window, context: context) }
                 guard let bundle = binding.target.process?.bundleID,
                     !router.isProtectedSurface(bundleID: bundle, role: nil, subrole: nil, windowTitle: nil)

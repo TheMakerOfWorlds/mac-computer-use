@@ -1,5 +1,7 @@
 import Foundation
 import MCLContracts
+import MCLDesktopObserve
+import Synchronization
 import Testing
 
 @testable import MCLDesktopInput
@@ -18,6 +20,30 @@ import Testing
         let changed = Fixture()
         changed.driver.afterWrite = { changed.driver.documentChanged = true }
         #expect(first(await changed.act(changed.args()))?["outcome"] == .string("dispatched_unverified"))
+    }
+
+    @Test(arguments: ["com.microsoft.VSCode", "com.tinyspeck.slackmacgap", "com.hnc.Discord", "com.anthropic.claudefordesktop"])
+    func actEnablesAXOncePerProcessAndInvalidatesOnRestart(_ bundleID: String) async throws {
+        let startMicros = Mutex<UInt64>(32)
+        let applied = Mutex<[pid_t]>([])
+        let enabler = ProcessAXEnabler(
+            isTrusted: { true },
+            startTime: { pid in pid == 5 ? startMicros.withLock { $0 } : nil },
+            applyAttributes: { pid in
+                applied.withLock { $0.append(pid) }
+                return (manual: true, enhanced: true)
+            }
+        )
+        let fixture = Fixture(bundle: bundleID, axEnabler: enabler)
+        #expect(first(await fixture.act(fixture.args(id: "req-1")))?["outcome"] == .string("verified_effect"))
+        #expect(applied.withLock { $0 } == [5])
+        // Subsequent act on the same running process hits the per-PID cache.
+        #expect(first(await fixture.act(fixture.args(fixture.press, id: "req-2")))?["outcome"] == .string("verified_effect"))
+        #expect(applied.withLock { $0 } == [5])
+        // After a process restart (new start time on same PID), AX is re-enabled.
+        startMicros.withLock { $0 = 99 }
+        #expect(first(await fixture.act(fixture.args(fixture.press, id: "req-3")))?["outcome"] == .string("verified_effect"))
+        #expect(applied.withLock { $0 } == [5, 5])
     }
     @Test func lyingValueAndTimeoutNeverFallThroughOrReplay() async {
         for timeOut in [false, true] {
