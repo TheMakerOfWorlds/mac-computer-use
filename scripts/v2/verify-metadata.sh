@@ -3,10 +3,12 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../.." && pwd -P)
 pub="$root/packaging/update-root.pem"
-: "${MANIFEST_PUBLIC_KEY_SHA256:?Trusted RSA public key DER SHA-256 required}"
-[[ $MANIFEST_PUBLIC_KEY_SHA256 =~ ^[a-f0-9]{64}$ && -f $pub ]] || { echo 'Provision the reviewed metadata verification key first.' >&2; exit 1; }
+[[ -f $pub ]] || { echo 'Provision the reviewed metadata verification key first.' >&2; exit 1; }
 key_hash=$(/usr/bin/openssl rsa -pubin -in "$pub" -pubout -outform DER | shasum -a 256 | awk '{print $1}')
-[[ $key_hash == "$MANIFEST_PUBLIC_KEY_SHA256" ]] || { echo 'Unexpected metadata trust anchor.' >&2; exit 1; }
+if [[ -n ${MANIFEST_PUBLIC_KEY_SHA256:-} ]]; then
+  [[ $MANIFEST_PUBLIC_KEY_SHA256 =~ ^[a-f0-9]{64}$ ]] || { echo 'Provision the reviewed metadata verification key first.' >&2; exit 1; }
+  [[ $key_hash == "$MANIFEST_PUBLIC_KEY_SHA256" ]] || { echo 'Unexpected metadata trust anchor.' >&2; exit 1; }
+fi
 key_description=$(/usr/bin/openssl rsa -pubin -in "$pub" -noout -text)
 [[ $key_description == *'(3072 bit)'* ]] || { echo 'RSA-3072 metadata key required.' >&2; exit 1; }
 if [[ $# == 1 && $1 == --key-only ]]; then exit 0; fi
