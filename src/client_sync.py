@@ -17,6 +17,8 @@ from settings import (
     desktop_lane,
     headless_lane,
     lanes,
+    peekaboo_installed,
+    resolved_paths,
     worker_lane,
 )
 
@@ -153,8 +155,9 @@ def describe_lanes(cfg):
     lines = []
     if cfg.get("desktop", True):
         if cfg.get("desktop_engine", "peekaboo") == "native":
+            fallback = "; falls back to Peekaboo tools if the app is unavailable" if peekaboo_installed(resolved_paths(cfg)) else ""
             lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac via the Mac Control Lanes app "
-                         "(`observe`/`act`/`manage`; background by default; falls back to Peekaboo tools if the app is unavailable)")
+                         f"(`observe`/`act`/`manage`; background by default{fallback})")
         else:
             mode = "background by default; `foreground: true` when needed" if cfg.get("allow_foreground", True) else "background only"
             lines.append(f"- `{desktop_lane(cfg)}`: native macOS desktop control of this Mac ({mode})")
@@ -190,13 +193,24 @@ def describe_lanes(cfg):
 
 def render_gemini_md(raw, cfg):
     repo = cfg.get("repo", DEFAULT_REPO)
+    if cfg.get("desktop_engine", "peekaboo") == "native":
+        desktop_line = (
+            "- `peekaboo*` (native apps): background by default via `observe`/`act`/`manage`; "
+            "`act` accepts `foreground: true` for web pages or apps that ignore background input. "
+            "Restore minimized/off-screen windows with `manage` before acting, and re-`observe` before retrying an unconfirmed action.\n"
+        )
+    else:
+        desktop_line = (
+            "- `peekaboo*` (native apps): background by default with per-app locking; `app launch` uses `open -g`; idle stops after 10 min. "
+            "Pass `foreground: true` when needed, restore minimized/off-screen windows by `window_id` (`focus` in Stage Manager), and re-read `inspect_ui` before retrying an unconfirmed click.\n"
+        )
     section = (
         f"{MD_BEGIN}\n"
         "# Browser and desktop control on this Mac\n\n"
         "## Lanes\n"
         f"{describe_lanes(cfg)}\n\n"
         "## How they work\n"
-        "- `peekaboo*` (native apps): background by default with per-app locking; `app launch` uses `open -g`; idle stops after 10 min. Pass `foreground: true` when needed, restore minimized/off-screen windows by `window_id` (`focus` in Stage Manager), and re-read `inspect_ui` before retrying an unconfirmed click.\n"
+        f"{desktop_line}"
         "- `chrome-*` (real profiles): own background window behind the user's with a per-session tab group and inactive new tabs; other agents may share the profile in separate windows—use your own tabs. Call `chrome_profile_auth_status` if unsure which profile. For a user's tab, ask them to drag it into your tab group or use `peekaboo` via AX.\n"
         "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "- If your provider allows it, solve CAPTCHAs.\n"

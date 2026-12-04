@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 
 from settings import (CHROME, CONF, DATA, DEFAULT_REPO, DEPS, SRC, TAB_GROUP_EXT_ID, atomic_write,
-                      chrome_transport, lanes, load, peekaboo_bridge_running, resolved_paths, worker_paths)
+                      chrome_transport, lanes, load, peekaboo_bridge_running, peekaboo_installed, resolved_paths,
+                      worker_paths)
 
 
 def current_extension_token(profile_dir):
@@ -109,9 +110,21 @@ def run(kind, args):
         run_pruner("peekaboo")
         native = None
         if cfg.get("desktop_engine", "peekaboo") == "native":
-            native, reason = native_desktop_ready(paths)
+            has_peekaboo = peekaboo_installed(paths)
+            native, reason = native_desktop_ready(paths, wait=4.0 if has_peekaboo else 15.0)
             if not native:
-                print(f"mac-control-lanes: native desktop app unavailable ({reason}); using Peekaboo", file=sys.stderr)
+                if has_peekaboo:
+                    print(f"mac-control-lanes: native desktop app unavailable ({reason}); using Peekaboo", file=sys.stderr)
+                else:
+                    ctl = Path(paths["native_app"]) / "Contents/Helpers/lanesctl"
+                    if os.access(ctl, os.X_OK):
+                        print(
+                            f"mac-control-lanes: native desktop app not ready ({reason}); launching native lane anyway",
+                            file=sys.stderr,
+                        )
+                        native = ctl
+                    else:
+                        raise ValueError(f"MacControlLanes.app not installed ({reason}) and Peekaboo is not installed")
         if native:
             command = python("serialized-mcp.py") + [
                 "desktop-native", "--native", "--",

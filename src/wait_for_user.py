@@ -81,7 +81,10 @@ def _peekaboo_cli_path():
 def check_peekaboo_trusted():
     """Return True if Peekaboo reports both Accessibility and Screen Recording granted."""
     cli = _peekaboo_cli_path()
-    if not os.access(cli, os.X_OK):
+    try:
+        if not cli or not os.access(cli, os.X_OK):
+            return False
+    except OSError:
         return False
     cmd = [str(cli), "permissions", "status", "--json"]
     try:
@@ -136,6 +139,14 @@ def check_condition(until, *, app=None, window_title=None, frontmost="", helper_
         ok = (helper_trusted_fn or helper_client.is_trusted)()
         return bool(ok), "Lanes Helper now trusted"
     if u == "peekaboo_trusted":
+        if peekaboo_trusted_fn is None or peekaboo_trusted_fn is check_peekaboo_trusted:
+            cli = _peekaboo_cli_path()
+            try:
+                cli_ok = bool(cli and os.access(cli, os.X_OK))
+            except OSError:
+                cli_ok = False
+            if not cli_ok:
+                return False, f"Peekaboo CLI not installed at {cli} (native lanes use MacControlLanes.app's own wait_for_user)"
         ok = (peekaboo_trusted_fn or check_peekaboo_trusted)()
         return bool(ok), "Peekaboo permissions granted"
     if u == "app_frontmost":
