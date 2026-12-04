@@ -1,5 +1,7 @@
 # Signing and releasing Mac Control Lanes
 
+> **Maintainer release workflow:** For publishing signed + notarized GitHub Releases directly from a maintainer's Mac (without GitHub Actions secrets) and how clients auto-update from them, see [docs/release-builds.md](../../release-builds.md) and `scripts/v2/publish-release.py`.
+
 The workflow stages **one arm64 macOS 15+ app** and creates a **draft**, not a public release. It does not install an app, enroll a login item, request privacy grants, or boot a VM. The development bundle ID and login label have `.dev` before any helper suffix; they do not share the production signing identity.
 
 ## Local check (no credentials)
