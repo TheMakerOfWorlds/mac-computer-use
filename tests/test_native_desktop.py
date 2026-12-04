@@ -92,15 +92,30 @@ class NativeDesktopTest(unittest.TestCase):
         self.assertIsNone(ctl)
         self.assertIn("not installed", reason)
 
-    def _desktop_command(self, cfg, ready):
+    def _desktop_command(self, cfg, ready, *, peekaboo_present=True):
         captured = {}
 
         def fake_exec(path, argv):
             captured["argv"] = argv
             raise SystemExit(0)
 
+        paths = {**settings.resolved_paths(cfg), "native_app": self.app}
+        if peekaboo_present:
+            p_cli = self.home / "peekaboo/peekaboo"
+            p_app = self.home / "peekaboo/Peekaboo.app"
+            p_cli.parent.mkdir(parents=True, exist_ok=True)
+            p_cli.write_text("#!/bin/sh\n")
+            p_cli.chmod(0o700)
+            (p_app / "Contents").mkdir(parents=True, exist_ok=True)
+            (p_app / "Contents/Info.plist").write_text("<plist/>")
+            paths["peekaboo_cli"] = p_cli
+            paths["peekaboo_app"] = p_app
+        else:
+            paths["peekaboo_cli"] = self.home / "absent/peekaboo"
+            paths["peekaboo_app"] = self.home / "absent/Peekaboo.app"
+
         with patch.object(launch, "load", return_value=cfg), \
-                patch.object(launch, "resolved_paths", return_value={**settings.resolved_paths(cfg), "native_app": self.app}), \
+                patch.object(launch, "resolved_paths", return_value=paths), \
                 patch.object(launch, "run_pruner"), \
                 patch.object(launch, "native_desktop_ready", return_value=ready), \
                 patch.object(launch.os, "execv", side_effect=fake_exec), \
@@ -164,6 +179,7 @@ class NativeDesktopTest(unittest.TestCase):
         text = init["result"]["instructions"]
         self.assertIn("Background-first.", text)  # the app's own guidance is kept
         self.assertIn("`observe` a window", text)
+        self.assertIn("`foreground: true` to `act`", text)
         self.assertIn("TCC prompts: click Allow", text)
         self.assertIn("wait_for_user", text)
         reply = call(2, "tools/call", {"name": "observe", "arguments": {}})["result"]
@@ -172,9 +188,14 @@ class NativeDesktopTest(unittest.TestCase):
         self.assertNotIn("structuredContent", reply)
 
     def test_lane_description_mentions_the_app(self):
-        native = client_sync.describe_lanes({"desktop_engine": "native"})
+        with patch.object(client_sync, "peekaboo_installed", return_value=True):
+            native = client_sync.describe_lanes({"desktop_engine": "native"})
         self.assertIn("Mac Control Lanes app", native)
         self.assertIn("falls back to Peekaboo", native)
+        with patch.object(client_sync, "peekaboo_installed", return_value=False):
+            native_only = client_sync.describe_lanes({"desktop_engine": "native"})
+        self.assertIn("Mac Control Lanes app", native_only)
+        self.assertNotIn("falls back to Peekaboo", native_only)
         self.assertNotIn("Mac Control Lanes app", client_sync.describe_lanes({}))
 
     def test_doctor_reports_native_app_without_failing(self):
