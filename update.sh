@@ -193,7 +193,7 @@ import json, sys
 sys.path.insert(0, sys.argv[1])
 import install
 res = install.install_native_app()
-if res.get("rebuilt") or res.get("error"):
+if res.get("rebuilt") or res.get("rolled_back") or res.get("error"):
     print(json.dumps(res))
 ' "$CURRENT_LINK/src" 2>>"$LOG_FILE" | while IFS= read -r line; do log_msg "native app: $line"; done
     return 0

@@ -27,6 +27,7 @@ PEEK = DATA / f"peekaboo-{PEEK_VERSION}"
 APP = PEEK / "Peekaboo.app"
 NATIVE_APP = HOME / "Applications/MacControlLanes.app"
 DESKTOP_ENGINES = ("peekaboo", "native")
+NATIVE_APP_SOURCES = ("auto", "release", "local")
 DEPS = DATA / "deps"
 DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
 LAUNCHD_LABEL = "com.mac-control-lanes.autoupdate"
@@ -38,6 +39,7 @@ HELPER_SOCKET = CONF / "helper.sock"
 ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+TEAM_ID = re.compile(r"[A-Z0-9]{10}")
 
 
 PATH_KEYS = {
@@ -187,6 +189,15 @@ def _validate(cfg, strict):
         raise ValueError("chrome_transport = 'cdp' requires engine = 'patchright'")
     if cfg.get("desktop_engine", "peekaboo") not in DESKTOP_ENGINES:
         raise ValueError("desktop_engine must be peekaboo or native")
+    native_source = cfg.get("native_app_source", "auto")
+    if native_source not in NATIVE_APP_SOURCES:
+        raise ValueError("native_app_source must be auto, release, or local")
+    native_repo = cfg.get("native_app_repo", DEFAULT_REPO)
+    if not isinstance(native_repo, str) or not REPO.fullmatch(native_repo):
+        raise ValueError("native_app_repo must be in owner/name format")
+    native_team = cfg.get("native_app_team", "")
+    if not isinstance(native_team, str) or (native_team and not TEAM_ID.fullmatch(native_team)):
+        raise ValueError("native_app_team must be a 10-character uppercase alphanumeric Apple Team ID")
     for key, default in (("desktop", True), ("allow_foreground", True)):
         if not isinstance(cfg.get(key, default), bool):
             raise ValueError(f"{key} must be true or false")

@@ -11,11 +11,15 @@ import plistlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 
 import client_sync
@@ -62,6 +66,7 @@ RELEASE_ITEMS = (
     "extension",
     "deps",
     "helper",
+    "packaging",
     "tests",
     "config.example.toml",
     "install.sh",
@@ -390,18 +395,380 @@ def _developer_id_identity(runner=subprocess.run):
     return match.group(1) if match else None
 
 
-def install_native_app(cfg=None, *, runner=subprocess.run, root=None, app_path=None, data_dir=None, build_root=None):
-    """Build and install MacControlLanes.app when the desktop lane uses the native engine.
+NATIVE_BUNDLE_ID = "com.mac-control-lanes.app"
+NATIVE_RELEASE_THROTTLE_SECONDS = 3600
+NATIVE_RELEASE_MAX_BYTES = 1024 ** 3
+NATIVE_RELEASE_MAX_ENTRIES = 512
 
-    Only rebuilds when its sources change, signs with the Mac's Developer ID identity so privacy grants
-    persist, and keeps the installed app on any failure (the desktop lane then falls back to Peekaboo).
-    Builds in the system temporary folder: build.sh refuses output inside the installed state."""
-    cfg = cfg if cfg is not None else (load(CONFIG) if CONFIG.is_file() else {})
-    if not cfg.get("desktop", True) or cfg.get("desktop_engine", "peekaboo") != "native":
-        return {"installed": False, "skipped": "desktop_engine is not native"}
-    root = Path(root) if root is not None else ROOT
-    app = Path(app_path) if app_path is not None else resolved_paths(cfg)["native_app"]
-    data = Path(data_dir) if data_dir is not None else DATA
+
+def _http_download(url, dest, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": "mac-control-lanes"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, Path(dest).open("wb") as out:
+        shutil.copyfileobj(resp, out, length=1024 * 256)
+
+
+def _gh_authenticated(runner):
+    try:
+        res = runner(["gh", "auth", "status"], capture_output=True, text=True, timeout=10, check=False)
+        return getattr(res, "returncode", 1) == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _download_release_files(repo, tag, filenames, dest_dir, *, fetch_fn, runner):
+    """Download release assets via HTTPS (10s timeout), falling back to authenticated `gh release download`."""
+    base = (
+        f"https://github.com/{repo}/releases/download/{tag}"
+        if tag
+        else f"https://github.com/{repo}/releases/latest/download"
+    )
+    last_err = None
+    try:
+        for name in filenames:
+            fetch_fn(f"{base}/{name}", dest_dir / name, 10)
+        return None
+    except (OSError, urllib.error.URLError, ValueError) as exc:
+        last_err = str(exc)
+        for name in filenames:
+            (dest_dir / name).unlink(missing_ok=True)
+
+    if _gh_authenticated(runner):
+        cmd = ["gh", "release", "download"]
+        if tag:
+            cmd.append(tag)
+        cmd.extend(["--repo", repo, "--dir", str(dest_dir), "--clobber"])
+        for name in filenames:
+            cmd.extend(["--pattern", name])
+        try:
+            res = runner(cmd, capture_output=True, text=True, timeout=120, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"release download failed ({last_err}; gh: {exc})"
+        if getattr(res, "returncode", 1) == 0 and all((dest_dir / name).is_file() for name in filenames):
+            return None
+        gh_err = (getattr(res, "stderr", "") or "").strip()
+        return f"release download failed ({last_err}; gh: {gh_err or 'failed'})"
+    return f"release download failed ({last_err})"
+
+
+def _verify_installed_codesign(app, runner):
+    try:
+        res = runner(
+            ["/usr/bin/codesign", "--verify", "--strict", str(app)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        return getattr(res, "returncode", 1) == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _codesign_metadata(app, runner):
+    """Return (identifier, team_id, is_developer_id) from `codesign -dv`."""
+    try:
+        res = runner(
+            ["/usr/bin/codesign", "-dv", str(app)],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (None, None, False)
+    if getattr(res, "returncode", 1) != 0:
+        return (None, None, False)
+    text = (getattr(res, "stderr", "") or "") + "\n" + (getattr(res, "stdout", "") or "")
+    ident_match = re.search(r"^Identifier=(.+)$", text, re.M)
+    team_match = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", text, re.M)
+    is_dev_id = bool(re.search(r"^Authority=Developer ID Application:", text, re.M))
+    return (
+        ident_match.group(1).strip() if ident_match else None,
+        team_match.group(1) if team_match else None,
+        is_dev_id,
+    )
+
+
+def _audit_release_zip(zip_path):
+    """Reject symlinks, zip-slip, backslashes, stray roots, duplicates, or oversized archives."""
+    with zipfile.ZipFile(zip_path) as archive:
+        names = set()
+        total_size = 0
+        has_app = False
+        for item in archive.infolist():
+            fname = item.filename
+            if fname.startswith("/") or "\\" in fname or stat.S_ISLNK(item.external_attr >> 16):
+                raise ValueError(f"Unsafe archive entry: {fname!r}")
+            parts = fname.rstrip("/").split("/")
+            if not parts or parts[0] not in ("MacControlLanes.app", "__MACOSX"):
+                raise ValueError(f"Unexpected archive root: {fname!r}")
+            if any(part in ("", ".", "..") for part in parts):
+                raise ValueError(f"Unsafe archive path segment: {fname!r}")
+            folded = fname.casefold()
+            if folded in names:
+                raise ValueError(f"Duplicate archive entry: {fname!r}")
+            names.add(folded)
+            total_size += item.file_size
+            if parts[0] == "MacControlLanes.app":
+                has_app = True
+        if not has_app:
+            raise ValueError("Archive does not contain MacControlLanes.app")
+        if total_size > NATIVE_RELEASE_MAX_BYTES or len(names) > NATIVE_RELEASE_MAX_ENTRIES:
+            raise ValueError("Invalid bundle archive size or entry count")
+
+
+def _probe_native_app_health(app, *, was_running, runner, clock, nap):
+    """Verify the newly installed MacControlLanes.app responds to `lanesctl status --json`."""
+    ctl = app / "Contents/Helpers/lanesctl"
+    if not ctl.is_file():
+        return False
+
+    def probe():
+        try:
+            res = runner([str(ctl), "status", "--json"], capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if getattr(res, "returncode", 1) != 0 or not (getattr(res, "stdout", "") or "").strip():
+            return None
+        try:
+            payload = json.loads(res.stdout)
+        except ValueError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    if not was_running:
+        payload = probe()
+        return payload is not None and "state" in payload
+
+    deadline = clock() + 5.0
+    while True:
+        payload = probe()
+        if payload is not None and (payload.get("state") == "ready" or payload.get("broker_socket_present") is True):
+            return True
+        if clock() >= deadline:
+            return False
+        nap(0.2)
+
+
+def _read_release_stamp(stamp_path):
+    if not stamp_path.is_file() or stamp_path.is_symlink():
+        return None
+    try:
+        data = json.loads(stamp_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _install_native_app_release(
+    cfg, *, runner, root, app, data, build_root, fetch_fn, now_fn, clock, nap
+):
+    """Install or update MacControlLanes.app from a signed + notarized GitHub Release."""
+    pub_pem = root / "packaging/update-root.pem"
+    if pub_pem.is_symlink() or not pub_pem.is_file():
+        return {"installed": app.is_dir(), "skipped": "no release verification key in this runtime"}
+
+    stamp_path = data / ".native-app-release.json"
+    stamp = _read_release_stamp(stamp_path)
+    now = now_fn()
+
+    # Hourly throttle: avoid hitting GitHub more than once per hour when installed and valid.
+    if (
+        stamp
+        and app.is_dir()
+        and isinstance(stamp.get("checkedAt"), (int, float))
+        and (now - stamp["checkedAt"]) < NATIVE_RELEASE_THROTTLE_SECONDS
+        and _verify_installed_codesign(app, runner)
+    ):
+        return {"installed": True, "rebuilt": False, "source": "release", "version": stamp.get("version")}
+
+    repo = cfg.get("native_app_repo", DEFAULT_REPO)
+    configured_team = cfg.get("native_app_team", "")
+    host_arch = platform.machine()
+    work = Path(tempfile.mkdtemp(prefix="mcl-native-release-", dir=build_root))
+    os.chmod(work, 0o700)
+    try:
+        err = _download_release_files(
+            repo, None, ("release.json", "release.json.sig"), work, fetch_fn=fetch_fn, runner=runner
+        )
+        if err:
+            return {"installed": app.is_dir(), "error": err}
+
+        manifest_path = work / "release.json"
+        sig_path = work / "release.json.sig"
+        if sig_path.stat().st_size != 384:
+            return {"installed": app.is_dir(), "error": "invalid release.json.sig length"}
+        sig_res = runner(
+            ["/usr/bin/openssl", "dgst", "-sha256", "-verify", str(pub_pem),
+             "-signature", str(sig_path), str(manifest_path)],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        if getattr(sig_res, "returncode", 1) != 0:
+            return {"installed": app.is_dir(), "error": "release.json signature verification failed"}
+
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"installed": app.is_dir(), "error": "invalid release.json"}
+        if not isinstance(manifest, dict):
+            return {"installed": app.is_dir(), "error": "invalid release.json"}
+
+        version = manifest.get("version")
+        build = manifest.get("build")
+        team = manifest.get("team")
+        sha256 = manifest.get("sha256")
+        size = manifest.get("bytes")
+        asset = manifest.get("asset")
+        tag = manifest.get("tag") or (f"v{version}" if isinstance(version, str) else "")
+
+        if (
+            type(manifest.get("schema")) is not int
+            or manifest.get("schema") != 1
+            or manifest.get("bundleID") != NATIVE_BUNDLE_ID
+            or manifest.get("arch") != host_arch
+            or not isinstance(team, str)
+            or not re.fullmatch(r"[A-Z0-9]{10}", team)
+            or not isinstance(version, str)
+            or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version)
+            or type(build) is not int
+            or not 1 <= build <= 9999
+            or not isinstance(sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", sha256)
+            or type(size) is not int
+            or not 0 < size <= NATIVE_RELEASE_MAX_BYTES
+            or not isinstance(asset, str)
+            or asset != f"MacControlLanes-{version}.zip"
+            or tag != f"v{version}"
+        ):
+            return {"installed": app.is_dir(), "error": "release.json failed schema or host validation"}
+
+        if configured_team and team != configured_team:
+            return {
+                "installed": app.is_dir(),
+                "error": f"release team {team} does not match configured native_app_team {configured_team}",
+            }
+
+        # Refuse a team change against an already-installed Developer ID app so macOS privacy grants survive.
+        if app.is_dir():
+            _, installed_team, is_dev_id = _codesign_metadata(app, runner)
+            if is_dev_id and installed_team and installed_team != team:
+                return {
+                    "installed": True,
+                    "error": f"refusing team change from {installed_team} to {team} to preserve privacy grants",
+                }
+
+        # Fast no-op when the installed release matches the signed manifest and still verifies.
+        if (
+            stamp
+            and app.is_dir()
+            and stamp.get("version") == version
+            and stamp.get("build") == build
+            and stamp.get("sha256") == sha256
+            and stamp.get("team") == team
+            and _verify_installed_codesign(app, runner)
+        ):
+            updated_stamp = dict(stamp, checkedAt=now)
+            atomic_write(stamp_path, (json.dumps(updated_stamp, indent=2) + "\n").encode("utf-8"), 0o600)
+            return {"installed": True, "rebuilt": False, "source": "release", "version": version}
+
+        # Download and verify the archive.
+        err = _download_release_files(repo, tag, (asset,), work, fetch_fn=fetch_fn, runner=runner)
+        if err:
+            return {"installed": app.is_dir(), "error": err}
+        zip_path = work / asset
+        if zip_path.stat().st_size != size:
+            return {"installed": app.is_dir(), "error": "downloaded archive size mismatch"}
+        with zip_path.open("rb") as stream:
+            actual_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual_sha256 != sha256:
+            return {"installed": app.is_dir(), "error": "downloaded archive sha256 mismatch"}
+
+        try:
+            _audit_release_zip(zip_path)
+        except (ValueError, zipfile.BadZipFile) as exc:
+            return {"installed": app.is_dir(), "error": f"unsafe release archive: {exc}"}
+
+        unpack = work / "unpack"
+        unpack.mkdir(mode=0o700)
+        ex_res = runner(
+            ["/usr/bin/ditto", "-x", "-k", str(zip_path), str(unpack)],
+            capture_output=True, text=True, timeout=300, check=False,
+        )
+        candidate = unpack / "MacControlLanes.app"
+        if getattr(ex_res, "returncode", 1) != 0 or candidate.is_symlink() or not candidate.is_dir():
+            return {"installed": app.is_dir(), "error": "failed to extract MacControlLanes.app"}
+
+        # Verify code signature, team, identifier, notarization staple, and Gatekeeper assessment.
+        cs_deep = runner(
+            ["/usr/bin/codesign", "--verify", "--strict", "--deep", str(candidate)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if getattr(cs_deep, "returncode", 1) != 0:
+            return {"installed": app.is_dir(), "error": "candidate codesign verification failed"}
+        cand_id, cand_team, _ = _codesign_metadata(candidate, runner)
+        if cand_id != NATIVE_BUNDLE_ID or cand_team != team:
+            return {
+                "installed": app.is_dir(),
+                "error": f"candidate identity/team mismatch ({cand_id!r}, {cand_team!r})",
+            }
+        staple = runner(
+            ["/usr/bin/xcrun", "stapler", "validate", str(candidate)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if getattr(staple, "returncode", 1) != 0:
+            return {"installed": app.is_dir(), "error": "candidate notarization staple validation failed"}
+        spctl = runner(
+            ["/usr/sbin/spctl", "--assess", "--type", "execute", str(candidate)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if getattr(spctl, "returncode", 1) != 0:
+            return {"installed": app.is_dir(), "error": "candidate Gatekeeper (spctl) assessment failed"}
+
+        # Atomic swap + optional relaunch + health probe + rollback on failure.
+        app.parent.mkdir(parents=True, exist_ok=True)
+        staged = app.with_name(app.name + ".new")
+        shutil.rmtree(staged, ignore_errors=True)
+        runner(["/usr/bin/ditto", str(candidate), str(staged)], check=True, capture_output=True, timeout=600)
+
+        was_running = runner(
+            ["/usr/bin/pgrep", "-f", str(app / "Contents/MacOS/")],
+            capture_output=True, check=False,
+        ).returncode == 0
+        if was_running:
+            runner(["/usr/bin/pkill", "-TERM", "-f", str(app / "Contents/MacOS/")], capture_output=True, check=False)
+
+        previous = app.with_name(app.name + ".previous")
+        shutil.rmtree(previous, ignore_errors=True)
+        if app.exists():
+            app.rename(previous)
+        staged.rename(app)
+
+        if was_running:
+            runner(["/usr/bin/open", "-g", str(app)], capture_output=True, timeout=30, check=False)
+
+        if not _probe_native_app_health(app, was_running=was_running, runner=runner, clock=clock, nap=nap):
+            if was_running:
+                runner(["/usr/bin/pkill", "-TERM", "-f", str(app / "Contents/MacOS/")], capture_output=True, check=False)
+            failed = app.with_name(app.name + ".failed")
+            shutil.rmtree(failed, ignore_errors=True)
+            if app.exists():
+                app.rename(failed)
+            if previous.exists():
+                previous.rename(app)
+            shutil.rmtree(failed, ignore_errors=True)
+            if was_running and app.exists():
+                runner(["/usr/bin/open", "-g", str(app)], capture_output=True, timeout=30, check=False)
+            return {
+                "installed": app.is_dir(),
+                "rolled_back": True,
+                "error": f"MacControlLanes.app v{version} failed health probe; rolled back",
+            }
+
+        shutil.rmtree(previous, ignore_errors=True)
+        new_stamp = {"version": version, "build": build, "sha256": sha256, "team": team, "checkedAt": now}
+        atomic_write(stamp_path, (json.dumps(new_stamp, indent=2) + "\n").encode("utf-8"), 0o600)
+        (data / ".native-app-source-sha256").unlink(missing_ok=True)
+        return {"installed": True, "rebuilt": True, "source": "release", "version": version}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _install_native_app_local(cfg, *, runner, root, app, data, build_root):
+    """Build and install MacControlLanes.app locally from source with Swift 6.1+ and Developer ID."""
     if not (root / "Package.swift").is_file() or not (root / "build.sh").is_file():
         return {"installed": app.is_dir(), "skipped": "no native sources in this release"}
     stamp = data / ".native-app-source-sha256"
@@ -442,11 +809,58 @@ def install_native_app(cfg=None, *, runner=subprocess.run, root=None, app_path=N
         staged.rename(app)
         shutil.rmtree(previous, ignore_errors=True)
         atomic_write(stamp, (current + "\n").encode("utf-8"), 0o600)
+        (data / ".native-app-release.json").unlink(missing_ok=True)
         if was_running:
             runner(["/usr/bin/open", "-g", str(app)], capture_output=True, timeout=30, check=False)
         return {"installed": True, "rebuilt": True}
     finally:
         shutil.rmtree(out, ignore_errors=True)
+
+
+def install_native_app(
+    cfg=None,
+    *,
+    runner=subprocess.run,
+    root=None,
+    app_path=None,
+    data_dir=None,
+    build_root=None,
+    fetch_fn=_http_download,
+    now_fn=time.time,
+    clock=time.monotonic,
+    nap=time.sleep,
+):
+    """Install or update MacControlLanes.app when the desktop lane uses the native engine.
+
+    Respects `native_app_source`:
+      - "auto" (default): try signed GitHub Release first; on failure/offline/missing key, fall back to local build.
+      - "release": signed GitHub Release only; keep installed app on failure.
+      - "local": local Swift build only (unchanged behavior).
+    """
+    cfg = cfg if cfg is not None else (load(CONFIG) if CONFIG.is_file() else {})
+    if not cfg.get("desktop", True) or cfg.get("desktop_engine", "peekaboo") != "native":
+        return {"installed": False, "skipped": "desktop_engine is not native"}
+    root = Path(root) if root is not None else ROOT
+    app = Path(app_path) if app_path is not None else resolved_paths(cfg)["native_app"]
+    data = Path(data_dir) if data_dir is not None else DATA
+    source = cfg.get("native_app_source", "auto")
+
+    if source == "local":
+        return _install_native_app_local(cfg, runner=runner, root=root, app=app, data=data, build_root=build_root)
+
+    rel_res = _install_native_app_release(
+        cfg, runner=runner, root=root, app=app, data=data, build_root=build_root,
+        fetch_fn=fetch_fn, now_fn=now_fn, clock=clock, nap=nap,
+    )
+    if source == "release" or (not rel_res.get("error") and not rel_res.get("skipped")):
+        return rel_res
+
+    local_res = _install_native_app_local(cfg, runner=runner, root=root, app=app, data=data, build_root=build_root)
+    if not local_res.get("error") and not local_res.get("skipped"):
+        return local_res
+    if rel_res.get("error") and local_res.get("skipped"):
+        return rel_res
+    return local_res
 
 
 def helper_source_hash(helper_dir=None):
@@ -829,7 +1243,8 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     if desktop and cfg.get("desktop_engine", "peekaboo") == "native":
         native = install_native_app(cfg)
         print("Mac Control Lanes app: " + (native.get("error") or native.get("skipped")
-              or ("built and installed" if native.get("rebuilt") else "up to date")))
+              or (f"installed v{native.get('version')} from release" if native.get("rebuilt") and native.get("source") == "release"
+                  else "built and installed" if native.get("rebuilt") else "up to date")))
     client_sync.apply(changes)
     if auto_update:
         install_launchd_agent()

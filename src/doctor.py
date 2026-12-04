@@ -114,16 +114,35 @@ def check_helper(
         )
 
 
-def check_native_app(paths, ready_fn=None):
+def _native_app_install_source(data_dir):
+    """Describe how MacControlLanes.app was installed from local stamps only (never fetches network)."""
+    rel_stamp = data_dir / ".native-app-release.json"
+    if rel_stamp.is_file():
+        try:
+            payload = json.loads(rel_stamp.read_text(encoding="utf-8"))
+            ver = payload.get("version")
+            if isinstance(ver, str) and ver:
+                return f"release v{ver}"
+        except (OSError, ValueError, TypeError):
+            pass
+    if (data_dir / ".native-app-source-sha256").is_file():
+        return "local build"
+    return None
+
+
+def check_native_app(paths, ready_fn=None, data_dir=None):
     """Report the Mac Control Lanes app without starting it; the desktop lane falls back to Peekaboo meanwhile."""
     if ready_fn is None:
         import launch
         ready_fn = launch.native_desktop_ready
     ctl, reason = ready_fn(paths, start=False)
+    source = _native_app_install_source(Path(data_dir) if data_dir is not None else DATA)
+    suffix = f", {source}" if source else ""
     if ctl:
-        print("OK   Mac Control Lanes app ready (native desktop lane)")
+        print(f"OK   Mac Control Lanes app ready (native desktop lane{suffix})")
         return True
-    print(f"WARN Mac Control Lanes app {reason}; the desktop lane uses Peekaboo until it is ready")
+    src_note = f" [{source}]" if source else ""
+    print(f"WARN Mac Control Lanes app {reason}{src_note}; the desktop lane uses Peekaboo until it is ready")
     return False
 
 
