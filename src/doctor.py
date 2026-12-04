@@ -33,6 +33,7 @@ from settings import (
     lanes,
     load,
     peekaboo_bridge_running,
+    peekaboo_installed,
     resolved_paths,
     worker_paths,
 )
@@ -131,7 +132,7 @@ def _native_app_install_source(data_dir):
 
 
 def check_native_app(paths, ready_fn=None, data_dir=None):
-    """Report the Mac Control Lanes app without starting it; the desktop lane falls back to Peekaboo meanwhile."""
+    """Report the Mac Control Lanes app without starting it."""
     if ready_fn is None:
         import launch
         ready_fn = launch.native_desktop_ready
@@ -142,7 +143,8 @@ def check_native_app(paths, ready_fn=None, data_dir=None):
         print(f"OK   Mac Control Lanes app ready (native desktop lane{suffix})")
         return True
     src_note = f" [{source}]" if source else ""
-    print(f"WARN Mac Control Lanes app {reason}{src_note}; the desktop lane uses Peekaboo until it is ready")
+    fallback = "; the desktop lane uses Peekaboo until it is ready" if peekaboo_installed(paths) else ""
+    print(f"WARN Mac Control Lanes app {reason}{src_note}{fallback}")
     return False
 
 
@@ -221,9 +223,10 @@ def main():
     paths = resolved_paths(cfg)
     check(sys.platform == "darwin", "macOS host")
     desktop = cfg.get("desktop", True)
-    if desktop:
+    native_engine = desktop and cfg.get("desktop_engine", "peekaboo") == "native"
+    if desktop and not native_engine:
         check(
-            os.access(paths["peekaboo_cli"], os.X_OK) and (paths["peekaboo_app"] / "Contents/Info.plist").exists(),
+            peekaboo_installed(paths),
             f"Pinned Peekaboo {PEEK_VERSION} CLI and bridge app",
         )
         if peekaboo_bridge_running(paths["peekaboo_app"]):
@@ -234,6 +237,8 @@ def main():
                 "WARN Peekaboo bridge app not running (stale or missing bridge.sock); Peekaboo falls back to its "
                 f"on-demand daemon. Restore with: open -g -a \"{paths['peekaboo_app']}\""
             )
+    elif native_engine:
+        print("INFO Peekaboo skipped (native desktop engine)")
     else:
         print("INFO Peekaboo skipped (browser-only mode)")
     for entry, version in (("patchright-core", "1.64.3"), ("@playwright/mcp", "0.0.85")):
@@ -328,10 +333,11 @@ def main():
             print("INFO no clients detected")
         for key in cfg.get("remotes", {}):
             print(f"INFO SSH lane {key} configured (no connection attempted)")
-    if desktop:
+    if desktop and not native_engine:
         check_helper()
-        if cfg.get("desktop_engine", "peekaboo") == "native":
-            check_native_app(paths)
+    elif native_engine:
+        print("INFO Lanes Helper skipped (native desktop engine)")
+        check_native_app(paths)
     else:
         print("INFO Lanes Helper skipped (browser-only mode)")
     if LAUNCHD_PLIST.is_file():

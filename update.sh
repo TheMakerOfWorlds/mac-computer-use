@@ -208,8 +208,10 @@ import json, sys
 sys.path.insert(0, sys.argv[1])
 import install
 from settings import CONFIG, load
-if CONFIG.is_file() and not load().get("desktop", True):
-    sys.exit(0)
+if CONFIG.is_file():
+    cfg = load()
+    if not cfg.get("desktop", True) or cfg.get("desktop_engine", "peekaboo") == "native":
+        sys.exit(0)
 res = install.install_helper()
 print(json.dumps(res))
 ' "$CURRENT_LINK/src" 2>>"$LOG_FILE"); then
@@ -243,7 +245,7 @@ if settings.DEPS.exists():
 install.write_runtime(json.loads(runtime.read_text())["node"], cfg.get("repo", settings.DEFAULT_REPO))
 if hasattr(install, "install_tab_group_extension_and_host"):
     install.install_tab_group_extension_and_host(cfg)
-if cfg.get("desktop", True):
+if cfg.get("desktop", True) and cfg.get("desktop_engine", "peekaboo") != "native":
     install.keep_peekaboo_running(settings.resolved_paths(cfg))
 client_sync.apply(client_sync.plan(cfg, settings.lanes(cfg)))
 ' "$CURRENT_LINK/src" >/dev/null 2>>"$LOG_FILE"

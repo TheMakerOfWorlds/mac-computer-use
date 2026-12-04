@@ -1162,6 +1162,48 @@ def _bootstrap_skip_reason(cfg, skip_chrome_bootstrap):
     return None
 
 
+def ensure_native_app_ready(paths, *, ready_fn=None, sleep_fn=time.sleep, poll_interval=2.0, wait=True):
+    """Check MacControlLanes.app readiness for native-engine installs, optionally polling until ready."""
+    if ready_fn is None:
+        import launch
+        ready_fn = launch.native_desktop_ready
+    ctl, reason = ready_fn(paths, start=True)
+    if ctl:
+        print("OK   Mac Control Lanes app ready (native desktop engine; Peekaboo not needed)")
+        return True
+    app = Path(paths["native_app"])
+    app_ctl = app / "Contents/Helpers/lanesctl"
+    if not wait or not os.access(app_ctl, os.X_OK):
+        print(
+            f"WAIT Mac Control Lanes app {reason}. Open the MacControlLanes menu-bar icon -> "
+            "Setup & Permissions to grant Accessibility and Screen & System Audio Recording.",
+            flush=True,
+        )
+        return False
+    print(
+        f"Waiting for Mac Control Lanes app to become ready ({reason}; open MacControlLanes -> "
+        "Setup & Permissions; press Ctrl-C to stop)...",
+        flush=True,
+    )
+    while not ctl:
+        sleep_fn(poll_interval)
+        ctl, reason = ready_fn(paths, start=False)
+    print("OK   Mac Control Lanes app ready (native desktop engine; Peekaboo not needed)")
+    return True
+
+
+def _format_native_install_result(native):
+    return (
+        native.get("error")
+        or native.get("skipped")
+        or (
+            f"installed v{native.get('version')} from release"
+            if native.get("rebuilt") and native.get("source") == "release"
+            else "built and installed" if native.get("rebuilt") else "up to date"
+        )
+    )
+
+
 def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False, no_wait=False,
         auto_profiles=True, browser_only=False):
     if browser_only and peekaboo_only:
@@ -1169,7 +1211,12 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     cfg = load(CONFIG if CONFIG.exists() else EXAMPLE)
     paths = resolved_paths(cfg)
     desktop = not browser_only and cfg.get("desktop", True)
-    if desktop or peekaboo_only:
+    native_engine = cfg.get("desktop_engine", "peekaboo") == "native"
+    desktop_native = desktop and native_engine
+    if (desktop or peekaboo_only) and native_engine:
+        print(f"1. MacControlLanes.app (native desktop engine) -> {paths['native_app']}")
+        print("2. Native app permissions -> Accessibility & Screen Recording (via MacControlLanes.app)")
+    elif desktop or peekaboo_only:
         print(f"1. Peekaboo {PEEK_VERSION} (app and CLI) -> {paths['peekaboo_cli']} / {paths['peekaboo_app']}")
         print("2. Peekaboo permissions -> Accessibility & Screen Recording")
     else:
@@ -1179,7 +1226,12 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
             print("Dry run complete. No changes made.")
             return 0
         if sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) < 15:
-            raise ValueError("Peekaboo requires macOS 15 or newer")
+            raise ValueError("Mac Control Lanes requires macOS 15 or newer" if native_engine else "Peekaboo requires macOS 15 or newer")
+        if native_engine:
+            native = install_native_app(cfg)
+            print("Mac Control Lanes app: " + _format_native_install_result(native))
+            ready = ensure_native_app_ready(paths, wait=not no_wait)
+            return 0 if ready else 2
         with tempfile.TemporaryDirectory(dir=DATA) as temp:
             install_peekaboo(Path(temp), paths)
         granted = ensure_peekaboo_permissions(paths, wait=not no_wait)
@@ -1206,7 +1258,8 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     if not changes:
         print("   No client detected. Rerun after installing a client or set client_paths.")
     reason = _bootstrap_skip_reason(cfg, skip_chrome_bootstrap)
-    print("5. Bootstrap Chrome extension -> " + (f"skipped ({reason})" if reason else "automated via Peekaboo"))
+    bootstrap_via = "automated via MacControlLanes.app" if desktop_native else "automated via Peekaboo"
+    print("5. Bootstrap Chrome extension -> " + (f"skipped ({reason})" if reason else bootstrap_via))
     print("6. Verify -> doctor.sh")
     if dry:
         print("Dry run complete. No changes made.")
@@ -1220,8 +1273,8 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     ) < 20:
         raise ValueError("Install Node.js 20+ and npm on PATH, then rerun")
 
-    # Step 1 & 2: Peekaboo first, then permissions, then Lanes Helper.
-    if desktop:
+    # Step 1 & 2: Peekaboo first, then permissions, then Lanes Helper (skipped on native engine).
+    if desktop and not native_engine:
         with tempfile.TemporaryDirectory(dir=DATA) as temp:
             install_peekaboo(Path(temp), paths)
         ensure_peekaboo_permissions(paths)
@@ -1246,9 +1299,7 @@ def run(dry, auto_update=True, skip_chrome_bootstrap=False, peekaboo_only=False,
     install_tab_group_extension_and_host(cfg)
     if desktop and cfg.get("desktop_engine", "peekaboo") == "native":
         native = install_native_app(cfg)
-        print("Mac Control Lanes app: " + (native.get("error") or native.get("skipped")
-              or (f"installed v{native.get('version')} from release" if native.get("rebuilt") and native.get("source") == "release"
-                  else "built and installed" if native.get("rebuilt") else "up to date")))
+        print("Mac Control Lanes app: " + _format_native_install_result(native))
     client_sync.apply(changes)
     if auto_update:
         install_launchd_agent()

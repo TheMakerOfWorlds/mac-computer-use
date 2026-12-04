@@ -325,6 +325,15 @@ def atomic_write(path, data, mode=0o600):
 BRIDGE_SOCKET = HOME / "Library/Application Support/Peekaboo/bridge.sock"
 
 
+def peekaboo_installed(paths):
+    """True when both the configured Peekaboo CLI and bridge app exist."""
+    if not isinstance(paths, dict):
+        return False
+    cli = paths.get("peekaboo_cli")
+    app = paths.get("peekaboo_app")
+    return bool(cli and app and os.access(cli, os.X_OK) and (Path(app) / "Contents/Info.plist").exists())
+
+
 def peekaboo_bridge_running(peekaboo_app, socket=BRIDGE_SOCKET):
     """True when the Peekaboo bridge app is running and its socket exists.
 
