@@ -133,7 +133,7 @@ class NativeDesktopTest(unittest.TestCase):
             "    elif req['method'] == 'tools/list':\n"
             "        res = {'tools': [{'name': 'observe', 'inputSchema': {'type': 'object'}}]}\n"
             "    else:\n"
-            "        res = {'content': [{'type': 'text', 'text': 'ok'}]}\n"
+            "        res = {'content': [{'type': 'text', 'text': 'ok'}], 'structuredContent': {'receipt': 'r1'}}\n"
             "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
         )
         env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "TMPDIR": str(self.home),
@@ -166,7 +166,10 @@ class NativeDesktopTest(unittest.TestCase):
         self.assertIn("`observe` a window", text)
         self.assertIn("TCC prompts: click Allow", text)
         self.assertIn("wait_for_user", text)
-        self.assertEqual(call(2, "tools/call", {"name": "observe", "arguments": {}})["result"]["content"][0]["text"], "ok")
+        reply = call(2, "tools/call", {"name": "observe", "arguments": {}})["result"]
+        self.assertEqual(reply["content"][0]["text"], "ok")
+        # The element tree lives in the text; clients that prefer structuredContent would hide it.
+        self.assertNotIn("structuredContent", reply)
 
     def test_lane_description_mentions_the_app(self):
         native = client_sync.describe_lanes({"desktop_engine": "native"})

@@ -2339,6 +2339,23 @@ def idle_watchdog():
             stop_backend(for_idle=True)
 
 
+def native_text_first(response_line):
+    """Native app replies carry the full element tree as text plus a short structured summary. Some clients
+    (e.g. Claude Code) show only structuredContent when present, hiding the tree, so keep just the text."""
+    try:
+        message = json.loads(response_line)
+        result = message["result"]
+    except Exception:
+        return response_line
+    if not isinstance(result, dict) or "structuredContent" not in result:
+        return response_line
+    content = result.get("content")
+    if not (isinstance(content, list) and any(isinstance(c, dict) and c.get("type") == "text" and c.get("text") for c in content)):
+        return response_line
+    result.pop("structuredContent", None)
+    return encode(message)
+
+
 def add_headless_restart_note(response_line):
     global headless_restart_note
     with backend_lock:
@@ -2463,6 +2480,8 @@ def handle_tool_call(message, line):
         response = maybe_annotate_challenge(tool_name, response)
         if headless:
             response = add_headless_restart_note(response)
+        if native:
+            response = native_text_first(response)
         write_line(response)
     except CallCancelledError:
         pass  # MCP sends no reply for a cancelled request; the backend and its tabs stay as they are.
