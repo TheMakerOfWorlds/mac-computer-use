@@ -4,12 +4,21 @@ import MCLContracts
 public struct InputAction: Sendable {
     public let intent: DesktopIntent
     public let fields: InputArguments
+    public var expectedFocusRef: String?
+    public init(intent: DesktopIntent, fields: InputArguments, expectedFocusRef: String? = nil) {
+        self.intent = intent
+        self.fields = fields
+        self.expectedFocusRef = expectedFocusRef
+    }
     var ref: String? {
         fields["ref"]?.stringValue ?? fields["at"].flatMap(Self.pointRef)
     }
+    var targetTextRef: String? {
+        ref ?? expectedFocusRef
+    }
     static func pointRef(_ value: JSONValue) -> String? { DesktopPointToken.numericString(value) == nil ? value.stringValue : nil }
     public var pointTokens: [JSONValue] { [fields["at"], fields["from"]].compactMap { $0 } + (fields["points"]?.arrayValue ?? []) + [fields["to"]].compactMap { $0 } }
-    public var references: [String] { [fields["ref"]?.stringValue].compactMap { $0 } + pointTokens.compactMap(Self.pointRef) }
+    public var references: [String] { [fields["ref"]?.stringValue, expectedFocusRef].compactMap { $0 } + pointTokens.compactMap(Self.pointRef) }
 }
 
 public struct InputBinding: Sendable {
@@ -104,6 +113,7 @@ public enum VerificationSample: Equatable, Sendable {
     func prepareManagement(_ args: InputArguments, target: InputTarget, context: SessionContext) throws -> PreparedInput
     func sample(window: String, expect: InputArguments, context: SessionContext) -> VerificationSample
     func signal(until: InputArguments, context: SessionContext) -> Bool?
+    func isTextEntryRef(_ ref: String, binding: InputBinding, context: SessionContext) -> Bool
 }
 
 extension DesktopInputDriverProtocol {
@@ -112,6 +122,7 @@ extension DesktopInputDriverProtocol {
     }
     public func resolve(window: String, context: SessionContext) throws -> InputBinding { throw failure(.staleRef) }
     public func resolve(window: String, steps: [InputAction], context: SessionContext) async throws -> InputBinding { try resolve(window: window, context: context) }
+    public func isTextEntryRef(_ ref: String, binding: InputBinding, context: SessionContext) -> Bool { false }
 }
 
 extension Dictionary where Key == String, Value == JSONValue {

@@ -282,6 +282,43 @@ public struct InputImageGeometry: Sendable {
         // Policy-free: do not block password fields, dialogs, or apps.
     }
 
+    public static let textEntryRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField",
+    ]
+
+    public static func isTextEntryElement(role: String?, subrole: String? = nil, editable: Bool = false) -> Bool {
+        if let role, textEntryRoles.contains(role) { return true }
+        if let subrole, ["AXSearchField", "AXSecureTextField", "AXContentEditable"].contains(subrole) { return true }
+        return editable
+    }
+
+    func isTextEntryElement(_ element: AXUIElement) -> Bool {
+        let role = read(element, kAXRoleAttribute) as? String
+        let subrole = read(element, kAXSubroleAttribute) as? String
+        let editable = read(element, "AXEditable") as? Bool == true
+        return Self.isTextEntryElement(role: role, subrole: subrole, editable: editable)
+    }
+
+    func isFocused(_ target: AXUIElement, pid: pid_t) -> Bool {
+        guard let focused = element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return false }
+        if CFEqual(focused, target) { return true }
+        var current = focused
+        for _ in 0..<8 {
+            guard let parent = element(current, kAXParentAttribute) else { return false }
+            if CFEqual(parent, target) { return true }
+            if CFEqual(parent, current) { return false }
+            current = parent
+        }
+        return false
+    }
+
+    public func isTextEntryRef(_ ref: String, binding: InputBinding, context: SessionContext) -> Bool {
+        guard let observed = receipts[InputScope(context)]?[binding.receipt],
+              let element = observed.elements[ref]
+        else { return false }
+        return isTextEntryElement(element)
+    }
+
     private func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement, descriptor: WindowDescriptor) throws -> Bool {
         var current = element
         for _ in 0..<64 {
@@ -459,6 +496,12 @@ public struct InputImageGeometry: Sendable {
             try secureCheck(node, bundle: proc.bundleID, title: title)
             if action.intent == .type && !context.allowForeground && !CFEqual(node, responder) {
                 throw failure(.wrongElementFocused)
+            }
+        }
+        if let expectedRef = action.expectedFocusRef, action.ref == nil {
+            guard let node = observed.elements[expectedRef] else { throw failure(.staleRef) }
+            guard try belongsToWindow(node, observed.scopeRoot ?? observed.window, descriptor: observed.descriptor) else {
+                throw failure(.windowTargetUnverified, "hit_target_unverified")
             }
         }
         for token in action.pointTokens {

@@ -356,4 +356,14 @@ extension MCLDesktopInputTests {
         #expect(recorded.map(\.0) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
         #expect(recorded.allSatisfy { $0.1 == .hidTap })
     }
+
+    @Test func recognizesNativeAndWebTextEntryElements() {
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"] {
+            #expect(LiveMacOSInputDriver.isTextEntryElement(role: role))
+        }
+        #expect(LiveMacOSInputDriver.isTextEntryElement(role: "AXGroup", subrole: "AXContentEditable"))
+        #expect(LiveMacOSInputDriver.isTextEntryElement(role: "AXGroup", editable: true))
+        #expect(!LiveMacOSInputDriver.isTextEntryElement(role: "AXButton"))
+        #expect(!LiveMacOSInputDriver.isTextEntryElement(role: "AXStaticText"))
+    }
 }

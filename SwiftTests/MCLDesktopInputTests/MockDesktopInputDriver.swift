@@ -40,6 +40,8 @@ final class MockTime: Sendable {
     var afterActivation: (() -> Void)?, afterWrite: (() -> Void)?, afterSample: (() -> Void)?
     var samples: [VerificationSample] = [], sampled = 0, signals = 0, signalValue: Bool? = false
     var managementReads = 0, managementWrites = 0, lastOperation = ""
+    var textEntryRefs: Set<String> = []
+    var customPrepare: (@MainActor (InputAction, DispatchTier, @escaping PreparedInput.Check) -> PreparedInput?)?
     init(bundle: String = "com.apple.Notes") {
         target = .init(
             handle: "win", generation: 33, process: .init(pid: 5, startTimeMicros: 32, bundleID: bundle), windowID: 17)
@@ -59,12 +61,15 @@ final class MockTime: Sendable {
         -> PreparedInput?
     {
         prepared.append(tier)
+        let check: PreparedInput.Check = { try self.validate(action, binding: binding, context: context) }
+        if let customPrepare {
+            return customPrepare(action, tier, check)
+        }
         if let acceptedTiers {
             guard acceptedTiers.contains(tier) else { return nil }
         } else {
             guard self.tier == tier else { return nil }
         }
-        let check: PreparedInput.Check = { try self.validate(action, binding: binding, context: context) }
         if action.intent == .type && tier == .accessibility {
             let replaceAll = action.fields["mode"]?.stringValue == "replace"
             guard
@@ -127,6 +132,9 @@ final class MockTime: Sendable {
     func signal(until: InputArguments, context: SessionContext) -> Bool? {
         signals += 1
         return signalValue
+    }
+    func isTextEntryRef(_ ref: String, binding: InputBinding, context: SessionContext) -> Bool {
+        textEntryRefs.contains(ref)
     }
 }
 

@@ -435,4 +435,151 @@ import Testing
         badArgs["foreground"] = .string("true")
         #expect(await fixture.act(badArgs)?["error"] == .string("invalid_request"))
     }
+
+    @Test func clickToFocusEscalatesToControlledForegroundAndReportsHonestFailure() async {
+        // 1. AX focus fails -> escalates to controlledForeground and succeeds.
+        let escalating = Fixture(bundle: "com.apple.Safari", implicitForeground: true)
+        escalating.driver.textEntryRefs = ["web_input"]
+        escalating.driver.customPrepare = { action, tier, check in
+            guard action.intent == .click else { return nil }
+            if tier == .accessibility {
+                return PreparedInput(check: check) { _ in
+                    escalating.driver.wrote.append(.accessibility)
+                    return InputEffect(false, reason: "focus_elsewhere")
+                }
+            }
+            if tier == .controlledForeground {
+                return PreparedInput(check: check) { _ in
+                    escalating.driver.activations += 1
+                    escalating.driver.wrote.append(.controlledForeground)
+                    return InputEffect(true, interference: .expectedForeground)
+                }
+            }
+            return nil
+        }
+        let clickStep: JSONValue = .object(["op": .string("click"), "ref": .string("web_input")])
+        let escalatedResult = await escalating.act(escalating.args(clickStep, id: "click-esc"))
+        #expect(escalatedResult?["overallOutcome"] == .string("verified_effect"))
+        #expect(first(escalatedResult)?["tier"] == .int(3))
+        #expect(escalating.driver.wrote == [.accessibility, .controlledForeground])
+        #expect(escalating.driver.activations == 1)
+
+        // 2. Both AX and controlledForeground fail to move focus -> honest dispatched_unverified + observe.
+        let failing = Fixture(bundle: "com.apple.Safari", implicitForeground: true)
+        failing.driver.textEntryRefs = ["web_input"]
+        failing.driver.customPrepare = { action, tier, check in
+            guard action.intent == .click, tier == .accessibility || tier == .controlledForeground else { return nil }
+            return PreparedInput(check: check) { _ in
+                failing.driver.wrote.append(tier)
+                return InputEffect(false, reason: "focus_elsewhere", interference: tier == .controlledForeground ? .expectedForeground : .noneObserved)
+            }
+        }
+        let failedResult = await failing.act(failing.args(clickStep, id: "click-fail"))
+        #expect(failedResult?["overallOutcome"] == .string("dispatched_unverified"))
+        #expect(failedResult?["recommendedNext"] == .string("observe"))
+        #expect(first(failedResult)?["reason"] == .string("focus_elsewhere"))
+        #expect(failing.driver.wrote == [.accessibility, .controlledForeground])
+    }
+
+    @Test func typeReportsDispatchedUnverifiedWhenFocusIsElsewhere() async {
+        // Batch: click text-entry ref, then type without ref -> verifies expectedFocusRef is passed and enforced.
+        var seenExpectedRef: String?
+        let failingBatch = Fixture(bundle: "com.apple.Safari", implicitForeground: true)
+        failingBatch.driver.textEntryRefs = ["web_input"]
+        failingBatch.driver.customPrepare = { action, tier, check in
+            if action.intent == .click && tier == .accessibility {
+                return PreparedInput(check: check) { _ in InputEffect(true) }
+            }
+            if action.intent == .type && tier == .accessibility {
+                seenExpectedRef = action.expectedFocusRef
+                return PreparedInput(check: check) { _ in InputEffect(false, reason: "focus_elsewhere") }
+            }
+            return nil
+        }
+        let batchSteps: JSONValue = .array([
+            .object(["op": .string("click"), "ref": .string("web_input")]),
+            .object(["op": .string("type"), "text": .string("hello")]),
+        ])
+        let batchResult = await failingBatch.act(failingBatch.args(batchSteps, id: "type-focus-lost"))
+        #expect(seenExpectedRef == "web_input")
+        #expect(batchResult?["overallOutcome"] == .string("dispatched_unverified"))
+        #expect(batchResult?["recommendedNext"] == .string("observe"))
+        #expect(batchResult?["steps"]?.arrayValue?.last?["reason"] == .string("focus_elsewhere"))
+
+        // Type with explicit ref where focus cannot move even in foreground -> honest dispatched_unverified.
+        let explicitRef = Fixture(bundle: "com.apple.Safari", implicitForeground: true)
+        explicitRef.driver.textEntryRefs = ["web_input"]
+        explicitRef.driver.customPrepare = { action, tier, check in
+            guard action.intent == .type, tier == .accessibility || tier == .controlledForeground else { return nil }
+            return PreparedInput(check: check) { _ in
+                explicitRef.driver.wrote.append(tier)
+                return InputEffect(false, reason: "focus_elsewhere", interference: tier == .controlledForeground ? .expectedForeground : .noneObserved)
+            }
+        }
+        let typeWithRef: JSONValue = .object(["op": .string("type"), "ref": .string("web_input"), "text": .string("hello")])
+        let refResult = await explicitRef.act(explicitRef.args(typeWithRef, id: "type-ref-fail"))
+        #expect(refResult?["overallOutcome"] == .string("dispatched_unverified"))
+        #expect(refResult?["recommendedNext"] == .string("observe"))
+        #expect(first(refResult)?["reason"] == .string("focus_elsewhere"))
+        #expect(explicitRef.driver.wrote == [.accessibility, .controlledForeground])
+    }
+
+    @Test func setValueFallsBackToForegroundWhenUnsupportedOrUnchanged() async {
+        let step: JSONValue = .object(["op": .string("set_value"), "ref": .string("web_input"), "value": .string("hello")])
+
+        // 1. AXValue unsupported (returns nil) -> falls back to controlledForeground.
+        let unsupported = Fixture(bundle: "com.apple.Safari", implicitForeground: true)
+        unsupported.driver.textEntryRefs = ["web_input"]
+        unsupported.driver.customPrepare = { action, tier, check in
+            guard action.intent == .setValue, tier == .controlledForeground else { return nil }
+            return PreparedInput(check: check) { _ in
+                unsupported.driver.wrote.append(.controlledForeground)
+                return InputEffect(true, interference: .expectedForeground)
+            }
+        }
+        let unsupportedResult = await unsupported.act(unsupported.args(step, id: "setval-unsupported"))
+        #expect(unsupportedResult?["overallOutcome"] == .string("verified_effect"))
+        #expect(first(unsupportedResult)?["tier"] == .int(3))
+        #expect(unsupported.driver.wrote == [.controlledForeground])
+
+        // 2. AXValue set returns value_unchanged -> escalates to controlledForeground and verifies.
+        let unchanged = Fixture(bundle: "com.apple.Safari", implicitForeground: true)
+        unchanged.driver.textEntryRefs = ["web_input"]
+        unchanged.driver.customPrepare = { action, tier, check in
+            guard action.intent == .setValue else { return nil }
+            if tier == .accessibility {
+                return PreparedInput(check: check) { _ in
+                    unchanged.driver.wrote.append(.accessibility)
+                    return InputEffect(false, reason: "value_unchanged")
+                }
+            }
+            if tier == .controlledForeground {
+                return PreparedInput(check: check) { _ in
+                    unchanged.driver.wrote.append(.controlledForeground)
+                    return InputEffect(true, interference: .expectedForeground)
+                }
+            }
+            return nil
+        }
+        let unchangedResult = await unchanged.act(unchanged.args(step, id: "setval-unchanged"))
+        #expect(unchangedResult?["overallOutcome"] == .string("verified_effect"))
+        #expect(first(unchangedResult)?["tier"] == .int(3))
+        #expect(unchanged.driver.wrote == [.accessibility, .controlledForeground])
+
+        // 3. Foreground fallback also fails readback -> honest dispatched_unverified + observe.
+        let failed = Fixture(bundle: "com.apple.Safari", implicitForeground: true)
+        failed.driver.textEntryRefs = ["web_input"]
+        failed.driver.customPrepare = { action, tier, check in
+            guard action.intent == .setValue, tier == .accessibility || tier == .controlledForeground else { return nil }
+            return PreparedInput(check: check) { _ in
+                failed.driver.wrote.append(tier)
+                return InputEffect(false, reason: tier == .accessibility ? "value_unchanged" : "readback_timeout",
+                    interference: tier == .controlledForeground ? .expectedForeground : .noneObserved)
+            }
+        }
+        let failedResult = await failed.act(failed.args(step, id: "setval-fail"))
+        #expect(failedResult?["overallOutcome"] == .string("dispatched_unverified"))
+        #expect(failedResult?["recommendedNext"] == .string("observe"))
+        #expect(first(failedResult)?["reason"] == .string("readback_timeout"))
+    }
 }

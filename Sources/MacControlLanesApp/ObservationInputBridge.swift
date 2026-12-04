@@ -132,7 +132,7 @@ extension ObservationRegisteringDriver {
                     if let resolved { return action.intent == .menu || action.intent != .type || resolved == target.responder || ["AXTextArea", "AXTextField", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains(Self.read(resolved, kAXRoleAttribute) as? String ?? "") }
                     return action.intent == .menu || (action.intent == .type && (target.focusedRef.flatMap { elements[$0] } == target.responder || ["AXTextArea", "AXTextField", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains(Self.read(target.responder, kAXRoleAttribute) as? String ?? "")))
                 case .controlledForeground:
-                    return [.press, .type, .click, .scroll, .drag, .hover].contains(action.intent)
+                    return [.press, .type, .click, .scroll, .drag, .hover, .setValue].contains(action.intent)
                 case .pidQuartz:
                     return [.click, .scroll, .drag, .hover].contains(action.intent)
                 case .documentCommand:
@@ -270,5 +270,15 @@ extension ObservationRegisteringDriver {
     }
     func sample(window: String, expect: InputArguments, context: SessionContext) -> VerificationSample { live.sample(window: window, expect: expect, context: context) }
     func signal(until: InputArguments, context: SessionContext) -> Bool? { live.signal(until: until, context: context) }
+    func isTextEntryRef(_ ref: String, binding: InputBinding, context: SessionContext) -> Bool {
+        guard let target = targets[binding.receipt],
+              target.evidence.deliveredRefs.contains(ref),
+              let element = try? target.evidence.resolveLiveAXElement(receipt: target.evidence.receipt, ref: ref, context: context)
+        else { return false }
+        let role = Self.read(element, kAXRoleAttribute) as? String
+        let subrole = Self.read(element, kAXSubroleAttribute) as? String
+        let editable = Self.read(element, "AXEditable") as? Bool == true
+        return LiveMacOSInputDriver.isTextEntryElement(role: role, subrole: subrole, editable: editable)
+    }
 }
 #endif

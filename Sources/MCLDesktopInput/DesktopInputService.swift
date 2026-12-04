@@ -206,8 +206,13 @@ public actor DesktopInputService: DesktopInputProtocol {
                     throw failure(.staleRef, "receipt_uncertain")
                 }
                 for action in steps { try await driver.validate(action, binding: binding, context: context) }
-                for (index, action) in steps.enumerated() {
+                var lastClickedTextEntryRef: String?
+                for (index, rawAction) in steps.enumerated() {
                     try Task.checkCancellation()
+                    var action = rawAction
+                    if action.intent == .type, action.ref == nil, let expectedRef = lastClickedTextEntryRef {
+                        action.expectedFocusRef = expectedRef
+                    }
                     try await driver.validate(action, binding: binding, context: context)
                     let route = router.route(bundleID: bundle, intent: action.intent)
                     guard route.bundleID == bundle, route.intent == action.intent else { throw failure(.unauthorized) }
@@ -251,9 +256,51 @@ public actor DesktopInputService: DesktopInputProtocol {
                         requestKey,
                         pending: receipt(
                             requestKey, window: window, base: base, steps: outcomes + [pending], count: steps.count))
-                    let step = await plan.dispatch(held.fence, index: index, op: action.intent.rawValue, tier: tier)
+                    var step = await plan.dispatch(held.fence, index: index, op: action.intent.rawValue, tier: tier)
+                    let shouldEscalate = !forceForeground
+                        && tier != .controlledForeground
+                        && step.outcome == .dispatchedUnverified
+                        && step.interference != .interferenceDetected
+                        && route.preferredTiers.contains(.controlledForeground)
+                        && context.allowForeground
+                        && ((action.intent == .click && step.reason == "focus_elsewhere")
+                            || (action.intent == .type && action.ref != nil && step.reason == "focus_elsewhere")
+                            || (action.intent == .setValue && step.reason == "value_unchanged"))
+                    if shouldEscalate {
+                        if !exclusiveLease {
+                            if let old = lease {
+                                await leases.release(old)
+                                lease = nil
+                            }
+                            if let acquired = try? await leases.acquire(
+                                binding.target, context: context, exclusive: true, digest: digest, token: token,
+                                allowImplicit: false)
+                            {
+                                lease = acquired
+                                exclusiveLease = true
+                            }
+                        }
+                        if exclusiveLease, let fgLease = lease {
+                            try await driver.validate(action, binding: binding, context: context)
+                            if let fgPlan = try await driver.prepare(
+                                action, tier: .controlledForeground, binding: binding, context: context)
+                            {
+                                try await fgPlan.check()
+                                try fgLease.fence.check()
+                                step = await fgPlan.dispatch(
+                                    fgLease.fence, index: index, op: action.intent.rawValue, tier: .controlledForeground)
+                            }
+                        }
+                    }
                     outcomes.append(step)
                     if step.outcome != .verifiedEffect || step.interference == .interferenceDetected { break }
+                    if action.intent == .click, let ref = action.ref,
+                       await driver.isTextEntryRef(ref, binding: binding, context: context)
+                    {
+                        lastClickedTextEntryRef = ref
+                    } else if [.click, .press, .menu].contains(action.intent) {
+                        lastClickedTextEntryRef = nil
+                    }
                 }
             } catch {
                 let index = outcomes.count
