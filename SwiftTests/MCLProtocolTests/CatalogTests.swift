@@ -65,6 +65,16 @@ import Testing
         }
         try SchemaValidator.validate(name: "act", arguments: act(.object(["op": .string("ax"), "ref": .string("r"), "name": .string("AXOpen")])))
         try SchemaValidator.validate(name: "act", arguments: act(.array([click, move]), grant: true))
+        var fgTrue = act(click)
+        fgTrue["foreground"] = .bool(true)
+        try SchemaValidator.validate(name: "act", arguments: fgTrue)
+        var fgFalse = act(click)
+        fgFalse["foreground"] = .bool(false)
+        try SchemaValidator.validate(name: "act", arguments: fgFalse)
+        var fgBad = act(click)
+        fgBad["foreground"] = .string("true")
+        Self.reject("act", fgBad)
+        #expect(CompactCatalog.instructions.contains("foreground: true"))
         try SchemaValidator.validate(name: "manage", arguments: ["op": .string("window.list"), "app": .string("a")])
         try SchemaValidator.validate(name: "manage", arguments: ["op": .string("app.launch"), "app": .string("/Applications/X.app")])
         for fields: Fields in [["op": .string("app.launch")], ["op": .string("window.list"), "space": .string("s")],

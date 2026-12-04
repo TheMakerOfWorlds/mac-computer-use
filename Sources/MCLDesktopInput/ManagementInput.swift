@@ -6,9 +6,12 @@ import MCLContracts
     private(set) var result: Result<NSRunningApplication, Error>?
 
     init(_ url: URL, configuration: NSWorkspace.OpenConfiguration) {
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, error in
+        // LaunchServices calls this on a background queue. The closure must not inherit this init's
+        // @MainActor isolation, or Swift 6's runtime isolation check traps (SIGTRAP) the whole app.
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { @Sendable app, error in
+            let pid = app?.processIdentifier
             Task { @MainActor in
-                if let app { self.result = .success(app) }
+                if let pid, let running = NSRunningApplication(processIdentifier: pid) { self.result = .success(running) }
                 else { self.result = .failure(error ?? failure(.outcomeUnknown)) }
             }
         }

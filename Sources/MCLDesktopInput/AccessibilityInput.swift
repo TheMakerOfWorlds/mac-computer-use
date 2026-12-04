@@ -163,12 +163,11 @@ extension LiveMacOSInputDriver {
         if action.intent == .menu {
             node = try resolveMenuPath(action, observed: observed)
         } else {
-            node = action.ref.flatMap { observed.elements[$0] } ?? observed.responder
+            node = action.targetTextRef.flatMap { observed.elements[$0] } ?? observed.responder
         }
         switch action.intent {
         case .type, .selectText:
-            guard ["AXTextArea", "AXTextField", "AXSecureTextField", "AXSearchField", "AXComboBox"].contains(read(node, kAXRoleAttribute) as? String ?? "")
-            else { return nil }
+            guard isTextEntryElement(node) else { return nil }
             guard let source = try? boundedText(node), let selected = selectedRange(node) else { return nil }
             let sameText: PreparedInput.Check = {
                 try check()
@@ -212,10 +211,7 @@ extension LiveMacOSInputDriver {
                     selectedSettable: useSelection, wholeSelection: wholeSelection, replaceAll: replaceAll,
                     plainValueAvailable: plain, notes: false)
             else { return nil }
-            let needsFocus = action.intent == .type && action.ref != nil && !CFEqual(node, observed.responder)
-            if needsFocus, try !canSet(node, kAXFocusedAttribute) { return nil }
-            return route.plan(check: pre, splice: splice, insertion: replacement) { route, text in
-                if needsFocus { try self.write(node, kAXFocusedAttribute, NSNumber(value: true)) }
+            let basePlan = route.plan(check: pre, splice: splice, insertion: replacement) { route, text in
                 try self.write(
                     node, route == .selectedText ? kAXSelectedTextAttribute : kAXValueAttribute, text as CFString)
             } readback: {
@@ -224,6 +220,34 @@ extension LiveMacOSInputDriver {
                 try check()
                 return result
             }
+            let pid = observed.descriptor.process.pid
+            if action.ref != nil {
+                return PreparedInput(check: basePlan.check) { fence in
+                    if !self.isFocused(node, pid: pid) {
+                        guard (try? self.canSet(node, kAXFocusedAttribute)) == true else {
+                            return InputEffect(false, reason: "focus_elsewhere")
+                        }
+                        do {
+                            try self.write(node, kAXFocusedAttribute, NSNumber(value: true))
+                        } catch {
+                            return InputEffect(false, reason: "focus_elsewhere")
+                        }
+                        guard try await settledInput(fence, matches: { self.isFocused(node, pid: pid) }) else {
+                            return InputEffect(false, reason: "focus_elsewhere")
+                        }
+                    }
+                    return try await basePlan.write(fence)
+                }
+            }
+            if action.expectedFocusRef != nil {
+                return PreparedInput(check: basePlan.check) { fence in
+                    guard self.isFocused(node, pid: pid) else {
+                        return InputEffect(false, reason: "focus_elsewhere")
+                    }
+                    return try await basePlan.write(fence)
+                }
+            }
+            return basePlan
         case .setValue:
             guard let value = action.fields["value"],
                 try canSet(node, kAXValueAttribute)
@@ -231,7 +255,8 @@ extension LiveMacOSInputDriver {
             return PreparedInput(check: check) { _ in
                 try self.write(node, kAXValueAttribute, self.native(value))
                 try check()
-                return InputEffect(value.matchesInputScalar(self.scalar(self.read(node, kAXValueAttribute))))
+                let matched = value.matchesInputScalar(self.scalar(self.read(node, kAXValueAttribute)))
+                return InputEffect(matched, reason: matched ? nil : (self.isTextEntryElement(node) ? "value_unchanged" : nil))
             }
         case .click, .menu, .ax:
             guard action.ref != nil || action.intent == .menu else { return nil }
@@ -240,6 +265,25 @@ extension LiveMacOSInputDriver {
                     || (action.fields["count"]?.intValue ?? 1) != 1
             {
                 return nil
+            }
+            if action.intent == .click, let ref = action.ref, let targetNode = observed.elements[ref],
+               isTextEntryElement(targetNode)
+            {
+                let pid = observed.descriptor.process.pid
+                return PreparedInput(check: check) { fence in
+                    if self.isFocused(targetNode, pid: pid) {
+                        return InputEffect(true)
+                    }
+                    if (try? self.canSet(targetNode, kAXFocusedAttribute)) == true {
+                        do {
+                            try self.write(targetNode, kAXFocusedAttribute, NSNumber(value: true))
+                            if try await settledInput(fence, matches: { self.isFocused(targetNode, pid: pid) }) {
+                                return InputEffect(true)
+                            }
+                        } catch {}
+                    }
+                    return InputEffect(false, reason: "focus_elsewhere")
+                }
             }
             if action.intent == .menu, read(node, kAXRoleAttribute) as? String != "AXMenuItem" {
                 throw failure(.staleRef)

@@ -154,7 +154,7 @@ public actor DesktopInputService: DesktopInputProtocol {
     public func executeAct(arguments args: InputArguments, context: SessionContext) async -> MCPCallResult {
         do {
             let args = try DesktopArgumentNormalizer.normalize(tool: "act", arguments: args)
-            try args.keysOnly("requestID", "receipt", "window", "steps", "foregroundGrant")
+            try args.keysOnly("requestID", "receipt", "window", "steps", "foregroundGrant", "foreground")
             let requestedReceipt = try args["receipt"].map { _ in try args.string("receipt") }
             let requestedWindow = try args["window"].map { _ in try args.string("window") }
             guard (requestedReceipt != nil) != (requestedWindow != nil) else { throw failure(.invalidRequest) }
@@ -163,6 +163,13 @@ public actor DesktopInputService: DesktopInputProtocol {
             guard (1...MCLConstants.maxBatchSteps).contains(list.count) else { throw failure(.invalidRequest) }
             let steps = try list.map(InputAction.init)
             let token = args["foregroundGrant"] == nil ? nil : try args.string("foregroundGrant")
+            let forceForeground: Bool
+            if let rawForeground = args["foreground"] {
+                guard case .bool(let flag) = rawForeground else { throw failure(.invalidRequest) }
+                forceForeground = flag
+            } else {
+                forceForeground = false
+            }
             let digest = try InputDigest.intent(tool: "act", arguments: args)
             let requestKey = try key(args, context: context)
             switch try await ledger.admit(requestKey, digest: journalDigest(args, "act", context)) {
@@ -173,8 +180,9 @@ public actor DesktopInputService: DesktopInputProtocol {
             var window = ""
             var base = requestedReceipt ?? ""
             var lease: ForegroundLeaseManager.Lease?
+            var exclusiveLease = false
             do {
-                guard token == nil || context.allowForeground else { throw failure(.foregroundDisallowed) }
+                guard (token == nil && !forceForeground) || context.allowForeground else { throw failure(.foregroundDisallowed) }
                 if let requestedWindow {
                     let binding = try await driver.resolve(window: requestedWindow, steps: steps, context: context)
                     base = binding.receipt
@@ -198,28 +206,39 @@ public actor DesktopInputService: DesktopInputProtocol {
                     throw failure(.staleRef, "receipt_uncertain")
                 }
                 for action in steps { try await driver.validate(action, binding: binding, context: context) }
-                for (index, action) in steps.enumerated() {
+                var lastClickedTextEntryRef: String?
+                for (index, rawAction) in steps.enumerated() {
                     try Task.checkCancellation()
+                    var action = rawAction
+                    if action.intent == .type, action.ref == nil, let expectedRef = lastClickedTextEntryRef {
+                        action.expectedFocusRef = expectedRef
+                    }
                     try await driver.validate(action, binding: binding, context: context)
                     let route = router.route(bundleID: bundle, intent: action.intent)
                     guard route.bundleID == bundle, route.intent == action.intent else { throw failure(.unauthorized) }
                     var selected: (DispatchTier, PreparedInput)?
-                    for tier in Set(route.preferredTiers.map(\.rawValue)).sorted().compactMap(
-                        DispatchTier.init(rawValue:)) where tier != .controlledForeground
-                    {
-                        if let plan = try await driver.prepare(action, tier: tier, binding: binding, context: context) {
-                            selected = (tier, plan)
-                            break
+                    if !forceForeground {
+                        for tier in Set(route.preferredTiers.map(\.rawValue)).sorted().compactMap(
+                            DispatchTier.init(rawValue:)) where tier != .controlledForeground
+                        {
+                            if let plan = try await driver.prepare(action, tier: tier, binding: binding, context: context) {
+                                selected = (tier, plan)
+                                break
+                            }
                         }
                     }
                     if selected == nil, route.preferredTiers.contains(.controlledForeground) {
                         guard context.allowForeground else { throw failure(.foregroundDisallowed) }
-                        if let old = lease {
-                            await leases.release(old)
-                            lease = nil
+                        if !exclusiveLease {
+                            if let old = lease {
+                                await leases.release(old)
+                                lease = nil
+                            }
+                            lease = try await leases.acquire(
+                                binding.target, context: context, exclusive: true, digest: digest, token: token,
+                                allowImplicit: forceForeground)
+                            exclusiveLease = true
                         }
-                        lease = try await leases.acquire(
-                            binding.target, context: context, exclusive: true, digest: digest, token: token)
                         try await driver.validate(action, binding: binding, context: context)
                         if let plan = try await driver.prepare(
                             action, tier: .controlledForeground, binding: binding, context: context)
@@ -237,9 +256,51 @@ public actor DesktopInputService: DesktopInputProtocol {
                         requestKey,
                         pending: receipt(
                             requestKey, window: window, base: base, steps: outcomes + [pending], count: steps.count))
-                    let step = await plan.dispatch(held.fence, index: index, op: action.intent.rawValue, tier: tier)
+                    var step = await plan.dispatch(held.fence, index: index, op: action.intent.rawValue, tier: tier)
+                    let shouldEscalate = !forceForeground
+                        && tier != .controlledForeground
+                        && step.outcome == .dispatchedUnverified
+                        && step.interference != .interferenceDetected
+                        && route.preferredTiers.contains(.controlledForeground)
+                        && context.allowForeground
+                        && ((action.intent == .click && step.reason == "focus_elsewhere")
+                            || (action.intent == .type && action.ref != nil && step.reason == "focus_elsewhere")
+                            || (action.intent == .setValue && step.reason == "value_unchanged"))
+                    if shouldEscalate {
+                        if !exclusiveLease {
+                            if let old = lease {
+                                await leases.release(old)
+                                lease = nil
+                            }
+                            if let acquired = try? await leases.acquire(
+                                binding.target, context: context, exclusive: true, digest: digest, token: token,
+                                allowImplicit: false)
+                            {
+                                lease = acquired
+                                exclusiveLease = true
+                            }
+                        }
+                        if exclusiveLease, let fgLease = lease {
+                            try await driver.validate(action, binding: binding, context: context)
+                            if let fgPlan = try await driver.prepare(
+                                action, tier: .controlledForeground, binding: binding, context: context)
+                            {
+                                try await fgPlan.check()
+                                try fgLease.fence.check()
+                                step = await fgPlan.dispatch(
+                                    fgLease.fence, index: index, op: action.intent.rawValue, tier: .controlledForeground)
+                            }
+                        }
+                    }
                     outcomes.append(step)
                     if step.outcome != .verifiedEffect || step.interference == .interferenceDetected { break }
+                    if action.intent == .click, let ref = action.ref,
+                       await driver.isTextEntryRef(ref, binding: binding, context: context)
+                    {
+                        lastClickedTextEntryRef = ref
+                    } else if [.click, .press, .menu].contains(action.intent) {
+                        lastClickedTextEntryRef = nil
+                    }
                 }
             } catch {
                 let index = outcomes.count

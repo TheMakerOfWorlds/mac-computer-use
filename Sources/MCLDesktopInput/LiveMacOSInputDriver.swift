@@ -93,6 +93,17 @@ public struct InputImageGeometry: Sendable {
 }
 
 @MainActor public final class LiveMacOSInputDriver: DesktopInputDriverProtocol {
+    public enum EventPostTarget: Equatable, Sendable {
+        case pid(pid_t)
+        case hidTap
+    }
+    public typealias EventPoster = @MainActor @Sendable (CGEvent, EventPostTarget) -> Void
+    public static let liveEventPoster: EventPoster = { event, target in
+        switch target {
+        case .pid(let pid): event.postToPid(pid)
+        case .hidTap: event.post(tap: .cghidEventTap)
+        }
+    }
     public typealias DocumentHook = @MainActor (InputAction, NativeInputObservation) throws -> ScopedDocumentEdit?
     let router: any AppRouterProtocol
     let document: DocumentHook?
@@ -101,6 +112,7 @@ public struct InputImageGeometry: Sendable {
     let approval: @MainActor (InputAction, InputBinding, SessionContext) -> Bool
     let spaces: (any InputSpaceAdapter)?
     let axEnabler: ProcessAXEnabler
+    let eventPoster: EventPoster
     struct Window {
         let target: InputTarget
         var ax: AXUIElement?
@@ -135,7 +147,8 @@ public struct InputImageGeometry: Sendable {
         router: any AppRouterProtocol, document: DocumentHook? = nil,
         launchQualified: (@MainActor (String) -> Bool)? = nil, spaces: (any InputSpaceAdapter)? = nil,
         axEnabler: ProcessAXEnabler = .shared,
-        approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in true }
+        approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in true },
+        eventPoster: @escaping EventPoster = LiveMacOSInputDriver.liveEventPoster
     ) {
         self.router = router
         self.document = document
@@ -145,6 +158,7 @@ public struct InputImageGeometry: Sendable {
         self.spaces = spaces ?? NativeSpaceInventory()
         self.axEnabler = axEnabler
         self.approval = approval
+        self.eventPoster = eventPoster
     }
 
     public func registerObservation(receipt: String, observation: NativeInputObservation, context: SessionContext)
@@ -266,6 +280,43 @@ public struct InputImageGeometry: Sendable {
     }
     func secureCheck(_ element: AXUIElement, bundle: String, title: String?) throws {
         // Policy-free: do not block password fields, dialogs, or apps.
+    }
+
+    public static let textEntryRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField",
+    ]
+
+    public static func isTextEntryElement(role: String?, subrole: String? = nil, editable: Bool = false) -> Bool {
+        if let role, textEntryRoles.contains(role) { return true }
+        if let subrole, ["AXSearchField", "AXSecureTextField", "AXContentEditable"].contains(subrole) { return true }
+        return editable
+    }
+
+    func isTextEntryElement(_ element: AXUIElement) -> Bool {
+        let role = read(element, kAXRoleAttribute) as? String
+        let subrole = read(element, kAXSubroleAttribute) as? String
+        let editable = read(element, "AXEditable") as? Bool == true
+        return Self.isTextEntryElement(role: role, subrole: subrole, editable: editable)
+    }
+
+    func isFocused(_ target: AXUIElement, pid: pid_t) -> Bool {
+        guard let focused = element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) else { return false }
+        if CFEqual(focused, target) { return true }
+        var current = focused
+        for _ in 0..<8 {
+            guard let parent = element(current, kAXParentAttribute) else { return false }
+            if CFEqual(parent, target) { return true }
+            if CFEqual(parent, current) { return false }
+            current = parent
+        }
+        return false
+    }
+
+    public func isTextEntryRef(_ ref: String, binding: InputBinding, context: SessionContext) -> Bool {
+        guard let observed = receipts[InputScope(context)]?[binding.receipt],
+              let element = observed.elements[ref]
+        else { return false }
+        return isTextEntryElement(element)
     }
 
     private func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement, descriptor: WindowDescriptor) throws -> Bool {
@@ -445,6 +496,12 @@ public struct InputImageGeometry: Sendable {
             try secureCheck(node, bundle: proc.bundleID, title: title)
             if action.intent == .type && !context.allowForeground && !CFEqual(node, responder) {
                 throw failure(.wrongElementFocused)
+            }
+        }
+        if let expectedRef = action.expectedFocusRef, action.ref == nil {
+            guard let node = observed.elements[expectedRef] else { throw failure(.staleRef) }
+            guard try belongsToWindow(node, observed.scopeRoot ?? observed.window, descriptor: observed.descriptor) else {
+                throw failure(.windowTargetUnverified, "hit_target_unverified")
             }
         }
         for token in action.pointTokens {

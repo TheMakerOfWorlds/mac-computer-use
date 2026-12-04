@@ -53,6 +53,20 @@ enum QuartzChord {
 }
 
 extension LiveMacOSInputDriver {
+    static func postTarget(for tier: DispatchTier, pid: pid_t) -> EventPostTarget {
+        tier == .controlledForeground ? .hidTap : .pid(pid)
+    }
+
+    func postEvents(
+        _ events: [CGEvent], tier: DispatchTier, pid: pid_t, keyPair: Bool,
+        gate: () throws -> Void
+    ) throws {
+        let target = Self.postTarget(for: tier, pid: pid)
+        try QuartzChord.post(events, keyPair: keyPair, gate: gate) { event in
+            self.eventPoster(event, target)
+        }
+    }
+
     static func postStroke(_ events: [CGEvent], gate: (CGEvent) throws -> Void, send: (CGEvent) -> Void,
         pause: () async throws -> Void, canRelease: () -> Bool) async throws {
         guard events.first?.type == .leftMouseDown, let up = events.last, up.type == .leftMouseUp else { throw failure(.internalError) }
@@ -157,7 +171,37 @@ extension LiveMacOSInputDriver {
             element(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute) == observed.window
     }
 
-    private func foregroundTarget(_ observed: NativeInputObservation, action: InputAction, fence: InputFence, pid: pid_t) async throws {
+    private static func textValue(for value: JSONValue) -> String? {
+        switch value {
+        case .string(let s): return s
+        case .int(let n): return String(n)
+        case .double(let d) where d.isFinite: return String(d)
+        default: return nil
+        }
+    }
+
+    private func ensureForegroundFocus(_ element: AXUIElement, observed: NativeInputObservation, fence: InputFence, pid: pid_t) async throws -> Bool {
+        if isFocused(element, pid: pid) { return true }
+        if (try? canSet(element, kAXFocusedAttribute)) == true {
+            do {
+                try write(element, kAXFocusedAttribute, NSNumber(value: true))
+                if try await settledInput(fence, timeout: 0.15, maxAttempts: 8, matches: { self.isFocused(element, pid: pid) }) {
+                    return true
+                }
+            } catch {}
+        }
+        if let center = elementCenter(element),
+            let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: center, mouseButton: .left),
+            let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left)
+        {
+            try checkHit(center, observed: observed, expected: element)
+            try fence.check(); self.eventPoster(down, .hidTap); try fence.check(); self.eventPoster(up, .hidTap)
+            return try await settledInput(fence, timeout: 0.5, maxAttempts: 25, matches: { self.isFocused(element, pid: pid) })
+        }
+        return false
+    }
+
+    private func foregroundTarget(_ observed: NativeInputObservation, action: InputAction, fence: InputFence, pid: pid_t) async throws -> Bool {
         guard let app = NSRunningApplication(processIdentifier: pid),
             app.activate() else {
             throw failure(.outcomeUnknown)
@@ -172,22 +216,13 @@ extension LiveMacOSInputDriver {
         guard try await settledInput(fence, timeout: 0.5, maxAttempts: 25, matches: {
             self.isKeyWindow(observed, pid: pid)
         }) else { throw failure(.wrongWindowFocused) }
-        if action.intent == .type, let ref = action.ref, let element = observed.elements[ref] {
-            var focused = false
-            if try canSet(element, kAXFocusedAttribute) {
-                do {
-                    try write(element, kAXFocusedAttribute, NSNumber(value: true))
-                    focused = true
-                } catch { focused = false }
-            }
-            if !focused, let center = elementCenter(element),
-                let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: center, mouseButton: .left),
-                let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left)
-            {
-                try checkHit(center, observed: observed, expected: element)
-                try fence.check(); down.postToPid(pid); try fence.check(); up.postToPid(pid)
-            }
+        if (action.intent == .type || action.intent == .setValue), let ref = action.ref, let element = observed.elements[ref] {
+            return try await ensureForegroundFocus(element, observed: observed, fence: fence, pid: pid)
         }
+        if action.intent == .type, action.ref == nil, let expectedRef = action.expectedFocusRef, let element = observed.elements[expectedRef] {
+            return isFocused(element, pid: pid)
+        }
+        return true
     }
 
     func eventPlan(
@@ -212,6 +247,15 @@ extension LiveMacOSInputDriver {
                 events += selectAll + delete
             }
             events += typed
+        case .setValue where foreground:
+            guard let ref = action.ref, let targetElement = observed.elements[ref],
+                isTextEntryElement(targetElement),
+                let value = action.fields["value"],
+                let text = Self.textValue(for: value),
+                let selectAll = keyEvents("cmd+a"), let delete = keyEvents("delete"),
+                let typed = unicodeEvents(text)
+            else { return nil }
+            events = selectAll + delete + typed
         case .click, .scroll:
             guard let at = action.fields["at"], let location = observed.point(at) else { return nil }
             points = [location]
@@ -267,14 +311,18 @@ extension LiveMacOSInputDriver {
             events = [event]
         default: return nil
         }
-        for event in events where action.intent == .click || action.intent == .scroll || action.intent == .drag {
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(desc.windowID))
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(desc.windowID))
+        if !foreground {
+            for event in events where action.intent == .click || action.intent == .scroll || action.intent == .drag {
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(desc.windowID))
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(desc.windowID))
+            }
         }
         let eventList = events
         let originalPoints = points
         let originalTokens = pointTokens.isEmpty ? (action.intent == .drag ? [] : [action.fields["at"]].compactMap { $0 }) : pointTokens
-        let initialText = action.intent == .type ? action.ref.flatMap { observed.elements[$0] }.flatMap { read($0, kAXValueAttribute) as? String } : nil
+        let initialText = (action.intent == .type || action.intent == .setValue)
+            ? action.targetTextRef.flatMap { observed.elements[$0] }.flatMap { read($0, kAXValueAttribute) as? String }
+            : nil
         let gate: PreparedInput.Check = {
             try check()
             guard CGPreflightPostEventAccess() else { throw failure(.permissionDenied) }
@@ -301,11 +349,21 @@ extension LiveMacOSInputDriver {
         return PreparedInput(check: gate) { fence in
             let before = NSWorkspace.shared.frontmostApplication?.processIdentifier
             if foreground {
-                try await self.foregroundTarget(observed, action: action, fence: fence, pid: pid)
+                let focusReady = try await self.foregroundTarget(observed, action: action, fence: fence, pid: pid)
                 try fence.check()
                 try self.sessionCheck(context: context)
+                if !focusReady {
+                    return InputEffect(false, reason: "focus_elsewhere", interference: .expectedForeground)
+                }
             } else {
                 try gate()
+            }
+            let preTypeText: String? = if foreground && action.intent == .type {
+                initialText ?? (action.targetTextRef.flatMap { observed.elements[$0] }
+                    ?? self.element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute))
+                    .flatMap { self.read($0, kAXValueAttribute) as? String }
+            } else {
+                initialText
             }
             var dispatchedAny = false
             let eventGate = {
@@ -314,29 +372,38 @@ extension LiveMacOSInputDriver {
                 if foreground && !self.isKeyWindow(observed, pid: pid) {
                     throw failure(.busy, "human_intervention")
                 }
-                if foreground && action.intent == .type, let ref = action.ref,
-                   self.element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute) != observed.elements[ref] {
+                if foreground && (action.intent == .type || action.intent == .setValue),
+                   let targetRef = action.targetTextRef,
+                   let targetElement = observed.elements[targetRef],
+                   !self.isFocused(targetElement, pid: pid) {
                     throw failure(.wrongElementFocused)
                 }
                 try fence.check()
             }
+            let postTarget = Self.postTarget(for: tier, pid: pid)
             if action.intent == .drag {
                 try await Self.postStroke(eventList, gate: { event in
                     try eventGate(); try self.sessionCheck(context: context)
                     guard self.identity(pid) == desc.process, observed.fresh() else { throw failure(.staleRef) }
                     try self.checkHit(event.location, observed: observed)
                     try fence.check()
-                }, send: { event in dispatchedAny = true; event.timestamp = DispatchTime.now().uptimeNanoseconds; event.postToPid(pid) }, pause: { try await Task.sleep(for: .milliseconds(3)) },
+                }, send: { event in dispatchedAny = true; event.timestamp = DispatchTime.now().uptimeNanoseconds; self.eventPoster(event, postTarget) }, pause: { try await Task.sleep(for: .milliseconds(3)) },
                    canRelease: { self.identity(pid) == desc.process && self.currentAXWindow(pid: pid, windowID: desc.windowID) == observed.window })
-            } else { try QuartzChord.post(eventList, keyPair: action.intent == .press, gate: eventGate, send: { event in
+            } else { try self.postEvents(eventList, tier: tier, pid: pid, keyPair: action.intent == .press, gate: {
+                try eventGate()
                 dispatchedAny = true
-                event.postToPid(pid)
             }) }
             try fence.check()
             try self.sessionCheck(context: context)
             let after = NSWorkspace.shared.frontmostApplication?.processIdentifier
             guard after == (foreground ? pid : before) else {
                 return InputEffect(false, reason: "focus_changed", interference: .interferenceDetected)
+            }
+            if foreground && action.intent == .click, let ref = action.ref, let element = observed.elements[ref], self.isTextEntryElement(element) {
+                let focused = try await settledInput(fence, timeout: 0.5, maxAttempts: 25) {
+                    self.isFocused(element, pid: pid)
+                }
+                return InputEffect(focused, reason: focused ? nil : "focus_elsewhere", interference: .expectedForeground)
             }
             if foreground && action.intent == .press {
                 guard try await settledInput(fence, timeout: 0.12, maxAttempts: 6, matches: {
@@ -345,25 +412,41 @@ extension LiveMacOSInputDriver {
             }
             if foreground && action.intent == .type {
                 let verified = try await settledInput(fence, timeout: 0.5, maxAttempts: 25) {
-                    let targetElement = action.ref.flatMap { observed.elements[$0] }
+                    let targetElement = action.targetTextRef.flatMap { observed.elements[$0] }
                         ?? self.element(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute)
-                    guard let element = targetElement else { return true }
+                    guard let element = targetElement else { return false }
+                    if action.targetTextRef != nil, !self.isFocused(element, pid: pid) { return false }
                     if let value = self.read(element, kAXValueAttribute) as? String {
                         if action.fields["mode"]?.stringValue == "replace" { return value == action.fields["text"]?.stringValue }
-                        if let initialText { return value != initialText }
+                        if let text = action.fields["text"]?.stringValue, text.isEmpty { return true }
+                        if let preTypeText { return value != preTypeText }
                         if let text = action.fields["text"]?.stringValue, !text.isEmpty {
                             return value.contains(text.split(separator: "\n").first.map(String.init) ?? text)
                         }
                         return true
                     }
-                    if let initialCount = (self.read(element, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue,
+                    if let currentCount = (self.read(element, kAXNumberOfCharactersAttribute) as? NSNumber)?.intValue,
                         let text = action.fields["text"]?.stringValue
                     {
-                        return initialText == nil ? initialCount >= text.utf16.count : initialCount != initialText!.utf16.count
+                        if text.isEmpty { return true }
+                        return preTypeText == nil ? currentCount >= text.utf16.count : currentCount != preTypeText!.utf16.count
                     }
                     return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
                 }
-                return InputEffect(verified, reason: verified ? nil : "readback_timeout", interference: .expectedForeground)
+                let failReason: String
+                if let targetRef = action.targetTextRef, let targetEl = observed.elements[targetRef], !self.isFocused(targetEl, pid: pid) {
+                    failReason = "focus_elsewhere"
+                } else {
+                    failReason = "readback_timeout"
+                }
+                return InputEffect(verified, reason: verified ? nil : failReason, interference: .expectedForeground)
+            }
+            if foreground && action.intent == .setValue, let ref = action.ref, let element = observed.elements[ref], let expected = action.fields["value"] {
+                let verified = try await settledInput(fence, timeout: 0.5, maxAttempts: 25) {
+                    expected.matchesInputScalar(self.scalar(self.read(element, kAXValueAttribute)))
+                }
+                let failReason = self.isFocused(element, pid: pid) ? "readback_timeout" : "focus_elsewhere"
+                return InputEffect(verified, reason: verified ? nil : failReason, interference: .expectedForeground)
             }
             return InputEffect(true, interference: foreground ? .expectedForeground : .noneObserved)
         }
