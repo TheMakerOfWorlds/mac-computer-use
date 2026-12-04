@@ -23,7 +23,9 @@ For a browser-only installation, skip steps 2 and 4b. Preview with `./install.sh
 
 ## 2. Peekaboo and macOS Privacy toggles
 
-Install Peekaboo and check Accessibility + Screen Recording permissions without blocking:
+On `desktop_engine = "native"` installs, Peekaboo is not needed: `./install.sh --peekaboo-only --no-wait` installs `MacControlLanes.app` and checks its readiness instead (exit `0` when ready, `2` if Accessibility / Screen Recording still need to be granted in the app's **Setup & Permissions**).
+
+On default (`peekaboo`) installs, install Peekaboo and check Accessibility + Screen Recording permissions without blocking:
 
 ```sh
 ./install.sh --peekaboo-only --no-wait
@@ -73,11 +75,15 @@ Fix failures yourself where possible:
 
 ### 4b. Lanes Helper Accessibility (Electron background control, optional but recommended)
 
-Skip this step for browser-only installs. Step 4's `./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. After step 4 (the installer also opens that pane and waits up to 60 s), use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
+Skip this step for browser-only or `desktop_engine = "native"` installs. Step 4's `./install.sh` builds and starts an invisible LaunchAgent (`Lanes Helper.app`, bundle ID `com.mac-control-lanes.helper`, `LSBackgroundOnly=true`, zero Dock or menu-bar icon) listening on `~/.config/mac-control-lanes/helper.sock`. On first untrusted launch, it prompts macOS via `AXIsProcessTrustedWithOptions` so it registers in Accessibility automatically. After step 4 (the installer also opens that pane and waits up to 60 s), use Peekaboo (`foreground: true`) to open **System Settings → Privacy & Security → Accessibility** (`x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`) and toggle **Lanes Helper** on (adding `~/.local/share/mac-control-lanes/Lanes Helper.app` via `+` if not yet listed). If macOS shows a password/Touch ID sheet or blocks the synthetic toggle, ask the user in one short line to authenticate and flip **Lanes Helper** on, and call `wait_for_user(until="helper_trusted", app="System Settings")` to resume automatically once granted. Verify with `./doctor.sh` (`OK   Lanes Helper running (Accessibility granted)`). If skipped or ungranted, everything else works identically.
 
 ### 4c. Native desktop app (optional)
 
-Only if the user asks for it: set `desktop_engine = "native"` in `~/.config/mac-control-lanes/config.toml`, re-run `./install.sh --skip-chrome-bootstrap` (downloads the signed, notarized app from the latest GitHub Release; without a release it builds locally if Swift 6.1+ and a `Developer ID Application` identity exist, otherwise it reports the skip and the desktop lane stays on Peekaboo), then open the **MacControlLanes** menu-bar icon → **Setup & Permissions** and switch on Accessibility and Screen & System Audio Recording (ask the user to authenticate if macOS shows a password/Touch ID sheet). Verify with `./doctor.sh` (`OK   Mac Control Lanes app ready`).
+Only if the user asks for it: set `desktop_engine = "native"` in `~/.config/mac-control-lanes/config.toml`, re-run `./install.sh --skip-chrome-bootstrap` (downloads the signed, notarized app from the latest GitHub Release; without a release it builds locally if Swift 6.1+ and a `Developer ID Application` identity exist), then open the **MacControlLanes** menu-bar icon → **Setup & Permissions** and switch on Accessibility and Screen & System Audio Recording (ask the user to authenticate if macOS shows a password/Touch ID sheet). Verify with `./doctor.sh` (`OK   Mac Control Lanes app ready`).
+
+On native installs, Peekaboo and Lanes Helper are not needed (the installer, `doctor.sh`, `update.sh`, and `bootstrap-chrome` skip them and use `MacControlLanes.app` directly). To remove them once native is working:
+- Unload and delete LaunchAgents: `~/Library/LaunchAgents/com.mac-control-lanes.helper.plist` (`launchctl bootout gui/$(id -u)/com.mac-control-lanes.helper`) and `~/Library/LaunchAgents/com.peekaboo.bridge.plist` if present (`launchctl bootout gui/$(id -u)/com.peekaboo.bridge`).
+- Delete the configured `peekaboo_cli` / `peekaboo_app` (default `~/.local/share/mac-control-lanes/peekaboo-<ver>`), `~/.local/share/mac-control-lanes/Lanes Helper.app`, and `~/.config/mac-control-lanes/helper.sock`.
 
 ## 5. Optional second Mac (SSH lanes)
 
