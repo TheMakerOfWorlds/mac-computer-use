@@ -53,6 +53,20 @@ enum QuartzChord {
 }
 
 extension LiveMacOSInputDriver {
+    static func postTarget(for tier: DispatchTier, pid: pid_t) -> EventPostTarget {
+        tier == .controlledForeground ? .hidTap : .pid(pid)
+    }
+
+    func postEvents(
+        _ events: [CGEvent], tier: DispatchTier, pid: pid_t, keyPair: Bool,
+        gate: () throws -> Void
+    ) throws {
+        let target = Self.postTarget(for: tier, pid: pid)
+        try QuartzChord.post(events, keyPair: keyPair, gate: gate) { event in
+            self.eventPoster(event, target)
+        }
+    }
+
     static func postStroke(_ events: [CGEvent], gate: (CGEvent) throws -> Void, send: (CGEvent) -> Void,
         pause: () async throws -> Void, canRelease: () -> Bool) async throws {
         guard events.first?.type == .leftMouseDown, let up = events.last, up.type == .leftMouseUp else { throw failure(.internalError) }
@@ -185,7 +199,7 @@ extension LiveMacOSInputDriver {
                 let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left)
             {
                 try checkHit(center, observed: observed, expected: element)
-                try fence.check(); down.postToPid(pid); try fence.check(); up.postToPid(pid)
+                try fence.check(); self.eventPoster(down, .hidTap); try fence.check(); self.eventPoster(up, .hidTap)
             }
         }
     }
@@ -267,9 +281,11 @@ extension LiveMacOSInputDriver {
             events = [event]
         default: return nil
         }
-        for event in events where action.intent == .click || action.intent == .scroll || action.intent == .drag {
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(desc.windowID))
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(desc.windowID))
+        if !foreground {
+            for event in events where action.intent == .click || action.intent == .scroll || action.intent == .drag {
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(desc.windowID))
+                event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(desc.windowID))
+            }
         }
         let eventList = events
         let originalPoints = points
@@ -320,17 +336,18 @@ extension LiveMacOSInputDriver {
                 }
                 try fence.check()
             }
+            let postTarget = Self.postTarget(for: tier, pid: pid)
             if action.intent == .drag {
                 try await Self.postStroke(eventList, gate: { event in
                     try eventGate(); try self.sessionCheck(context: context)
                     guard self.identity(pid) == desc.process, observed.fresh() else { throw failure(.staleRef) }
                     try self.checkHit(event.location, observed: observed)
                     try fence.check()
-                }, send: { event in dispatchedAny = true; event.timestamp = DispatchTime.now().uptimeNanoseconds; event.postToPid(pid) }, pause: { try await Task.sleep(for: .milliseconds(3)) },
+                }, send: { event in dispatchedAny = true; event.timestamp = DispatchTime.now().uptimeNanoseconds; self.eventPoster(event, postTarget) }, pause: { try await Task.sleep(for: .milliseconds(3)) },
                    canRelease: { self.identity(pid) == desc.process && self.currentAXWindow(pid: pid, windowID: desc.windowID) == observed.window })
-            } else { try QuartzChord.post(eventList, keyPair: action.intent == .press, gate: eventGate, send: { event in
+            } else { try self.postEvents(eventList, tier: tier, pid: pid, keyPair: action.intent == .press, gate: {
+                try eventGate()
                 dispatchedAny = true
-                event.postToPid(pid)
             }) }
             try fence.check()
             try self.sessionCheck(context: context)

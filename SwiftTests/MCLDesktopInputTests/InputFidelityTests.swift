@@ -325,4 +325,35 @@ extension MCLDesktopInputTests {
         #expect(result.outcome == .verifiedEffect)
         #expect(state.text == "ours" && state.writes == 1)
     }
+
+    @Test func controlledForegroundPostsViaHIDTapAndPidQuartzPostsToPid() async throws {
+        var recorded: [(CGEventType, LiveMacOSInputDriver.EventPostTarget)] = []
+        let driver = LiveMacOSInputDriver(router: MockRouter(), eventPoster: { event, target in
+            recorded.append((event.type, target))
+        })
+        let point = CGPoint(x: 100, y: 200)
+        let mouseDown = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left))
+        let mouseUp = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left))
+        let keyDown = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true))
+        let keyUp = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false))
+
+        try driver.postEvents([mouseDown, mouseUp], tier: .controlledForeground, pid: 4321, keyPair: false, gate: {})
+        try driver.postEvents([keyDown, keyUp], tier: .controlledForeground, pid: 4321, keyPair: true, gate: {})
+        #expect(recorded.map(\.0) == [.leftMouseDown, .leftMouseUp, .keyDown, .keyUp])
+        #expect(recorded.allSatisfy { $0.1 == .hidTap })
+
+        recorded.removeAll()
+        try driver.postEvents([mouseDown, mouseUp], tier: .pidQuartz, pid: 4321, keyPair: false, gate: {})
+        #expect(recorded.map(\.0) == [.leftMouseDown, .leftMouseUp])
+        #expect(recorded.allSatisfy { $0.1 == .pid(4321) })
+
+        recorded.removeAll()
+        let drag = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: CGPoint(x: 120, y: 220), mouseButton: .left))
+        let fgTarget = LiveMacOSInputDriver.postTarget(for: .controlledForeground, pid: 4321)
+        try await LiveMacOSInputDriver.postStroke([mouseDown, drag, mouseUp], gate: { _ in }, send: { event in
+            driver.eventPoster(event, fgTarget)
+        }, pause: {}, canRelease: { false })
+        #expect(recorded.map(\.0) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        #expect(recorded.allSatisfy { $0.1 == .hidTap })
+    }
 }

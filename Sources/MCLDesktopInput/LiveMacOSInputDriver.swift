@@ -93,6 +93,17 @@ public struct InputImageGeometry: Sendable {
 }
 
 @MainActor public final class LiveMacOSInputDriver: DesktopInputDriverProtocol {
+    public enum EventPostTarget: Equatable, Sendable {
+        case pid(pid_t)
+        case hidTap
+    }
+    public typealias EventPoster = @MainActor @Sendable (CGEvent, EventPostTarget) -> Void
+    public static let liveEventPoster: EventPoster = { event, target in
+        switch target {
+        case .pid(let pid): event.postToPid(pid)
+        case .hidTap: event.post(tap: .cghidEventTap)
+        }
+    }
     public typealias DocumentHook = @MainActor (InputAction, NativeInputObservation) throws -> ScopedDocumentEdit?
     let router: any AppRouterProtocol
     let document: DocumentHook?
@@ -101,6 +112,7 @@ public struct InputImageGeometry: Sendable {
     let approval: @MainActor (InputAction, InputBinding, SessionContext) -> Bool
     let spaces: (any InputSpaceAdapter)?
     let axEnabler: ProcessAXEnabler
+    let eventPoster: EventPoster
     struct Window {
         let target: InputTarget
         var ax: AXUIElement?
@@ -135,7 +147,8 @@ public struct InputImageGeometry: Sendable {
         router: any AppRouterProtocol, document: DocumentHook? = nil,
         launchQualified: (@MainActor (String) -> Bool)? = nil, spaces: (any InputSpaceAdapter)? = nil,
         axEnabler: ProcessAXEnabler = .shared,
-        approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in true }
+        approval: @escaping @MainActor (InputAction, InputBinding, SessionContext) -> Bool = { _, _, _ in true },
+        eventPoster: @escaping EventPoster = LiveMacOSInputDriver.liveEventPoster
     ) {
         self.router = router
         self.document = document
@@ -145,6 +158,7 @@ public struct InputImageGeometry: Sendable {
         self.spaces = spaces ?? NativeSpaceInventory()
         self.axEnabler = axEnabler
         self.approval = approval
+        self.eventPoster = eventPoster
     }
 
     public func registerObservation(receipt: String, observation: NativeInputObservation, context: SessionContext)
