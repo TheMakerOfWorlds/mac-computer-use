@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -248,6 +249,10 @@ def find_developer_id(
         if found_team == team_id:
             return full
     raise ReleaseError("No Developer ID Application signing identity found for configured TEAM_ID")
+
+
+LOCATE_DRAFT_ATTEMPTS = 15
+LOCATE_DRAFT_DELAY = 2.0
 
 
 def list_releases(repo: str, *, runner: Callable[..., Any] = subprocess.run) -> list[dict[str, Any]]:
@@ -509,6 +514,7 @@ def publish(
     environ: dict[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
     temp_parent: Path | None = None,
+    sleep: Callable[[float], Any] = time.sleep,
 ) -> dict[str, Any]:
     """Run full preflight, build, smoke, notarize, sign, verify, draft upload, and promotion."""
     ctx = preflight(
@@ -653,12 +659,18 @@ def publish(
             )
             if res.returncode != 0:
                 raise ReleaseError(f"gh release create --draft failed: {(res.stderr or '').strip()}")
-            # Resolve created draft ID via releases API
-            refreshed = list_releases(repo, runner=runner)
-            draft = next(
-                (r for r in refreshed if isinstance(r, dict) and r.get("tag_name") == tag and r.get("draft")),
-                None,
-            )
+            # Resolve created draft ID via releases API (GitHub can take a few seconds to list a new draft)
+            draft = None
+            for attempt in range(LOCATE_DRAFT_ATTEMPTS):
+                refreshed = list_releases(repo, runner=runner)
+                draft = next(
+                    (r for r in refreshed if isinstance(r, dict) and r.get("tag_name") == tag and r.get("draft")),
+                    None,
+                )
+                if draft is not None:
+                    break
+                if attempt + 1 < LOCATE_DRAFT_ATTEMPTS:
+                    sleep(LOCATE_DRAFT_DELAY)
             if draft is None or draft.get("id") is None:
                 raise ReleaseError(f"Created draft release for {tag} could not be located via GitHub API")
         else:
