@@ -77,7 +77,7 @@ Skip this step for browser-only installs. Step 4's `./install.sh` builds and sta
 
 ### 4c. Native desktop app (optional)
 
-Only if the user asks for it: set `desktop_engine = "native"` in `~/.config/mac-control-lanes/config.toml`, re-run `./install.sh --skip-chrome-bootstrap` (needs Swift 6.1+ and a `Developer ID Application` identity; otherwise it reports the skip and the desktop lane stays on Peekaboo), then open the **MacControlLanes** menu-bar icon → **Setup & Permissions** and switch on Accessibility and Screen & System Audio Recording (ask the user to authenticate if macOS shows a password/Touch ID sheet). Verify with `./doctor.sh` (`OK   Mac Control Lanes app ready`).
+Only if the user asks for it: set `desktop_engine = "native"` in `~/.config/mac-control-lanes/config.toml`, re-run `./install.sh --skip-chrome-bootstrap` (downloads the signed, notarized app from the latest GitHub Release; without a release it builds locally if Swift 6.1+ and a `Developer ID Application` identity exist, otherwise it reports the skip and the desktop lane stays on Peekaboo), then open the **MacControlLanes** menu-bar icon → **Setup & Permissions** and switch on Accessibility and Screen & System Audio Recording (ask the user to authenticate if macOS shows a password/Touch ID sheet). Verify with `./doctor.sh` (`OK   Mac Control Lanes app ready`).
 
 ## 5. Optional second Mac (SSH lanes)
 

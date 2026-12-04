@@ -398,6 +398,31 @@ class NativeReleaseClientTests(unittest.TestCase):
         self.assertIn("error", res)
         self.assertEqual((self.app / "Contents/Info.plist").read_text(), "existing")
 
+    def test_auto_keeps_installed_release_when_github_unreachable(self):
+        self._add_local_sources()
+        (self.app / "Contents").mkdir(parents=True)
+        (self.app / "Contents/Info.plist").write_text("from-release")
+        self.data.mkdir(parents=True, exist_ok=True)
+        (self.data / ".native-app-release.json").write_text(
+            '{"version": "2.0.1", "build": 2001, "sha256": "' + "0" * 64 + '", "team": "ABCDE12345", "checkedAt": 0}')
+
+        def offline_fetch(url, dest, timeout=10):
+            raise OSError("offline")
+
+        def runner(cmd, **kw):
+            if cmd[0] == "gh":
+                return completed(returncode=1)
+            raise AssertionError(f"Should not rebuild locally over an installed release: {cmd}")
+
+        res = install.install_native_app(
+            {"desktop_engine": "native", "native_app_source": "auto"},
+            runner=runner, root=self.root, app_path=self.app, data_dir=self.data,
+            build_root=self.home, fetch_fn=offline_fetch,
+        )
+        self.assertTrue(res["installed"])
+        self.assertIn("error", res)
+        self.assertEqual((self.app / "Contents/Info.plist").read_text(), "from-release")
+
     def test_local_mode_skips_network_even_when_pem_present(self):
         self._add_local_sources()
         res = install.install_native_app(

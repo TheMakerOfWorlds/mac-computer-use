@@ -534,7 +534,7 @@ def _probe_native_app_health(app, *, was_running, runner, clock, nap):
         payload = probe()
         return payload is not None and "state" in payload
 
-    deadline = clock() + 5.0
+    deadline = clock() + 20.0
     while True:
         payload = probe()
         if payload is not None and (payload.get("state") == "ready" or payload.get("broker_socket_present") is True):
@@ -853,6 +853,10 @@ def install_native_app(
         fetch_fn=fetch_fn, now_fn=now_fn, clock=clock, nap=nap,
     )
     if source == "release" or (not rel_res.get("error") and not rel_res.get("skipped")):
+        return rel_res
+    # Once a release is installed, keep it through GitHub outages or a refused update rather than
+    # replacing it with a local build; local builds are only the fallback before any release exists.
+    if rel_res.get("error") and app.is_dir() and _read_release_stamp(data / ".native-app-release.json"):
         return rel_res
 
     local_res = _install_native_app_local(cfg, runner=runner, root=root, app=app, data=data, build_root=build_root)
