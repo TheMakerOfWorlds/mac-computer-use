@@ -33,7 +33,7 @@ final class MockTime: Sendable {
 
 @MainActor final class MockDesktopInputDriver: DesktopInputDriverProtocol {
     let target: InputTarget
-    var tier: DispatchTier = .accessibility, wrote: [DispatchTier] = [], prepared: [DispatchTier] = []
+    var tier: DispatchTier = .accessibility, acceptedTiers: Set<DispatchTier>? = nil, wrote: [DispatchTier] = [], prepared: [DispatchTier] = []
     var selectedText = true, lie = false, timeout = false, documentChanged = false
     var source = "A😀Z", caret = NSRange(location: 1, length: 2), routes: [TextWriteRoute] = []
     var wrongWindow = false, secure = false, locked = false, changeAfterFirst = false, activations = 0
@@ -59,7 +59,11 @@ final class MockTime: Sendable {
         -> PreparedInput?
     {
         prepared.append(tier)
-        guard self.tier == tier else { return nil }
+        if let acceptedTiers {
+            guard acceptedTiers.contains(tier) else { return nil }
+        } else {
+            guard self.tier == tier else { return nil }
+        }
         let check: PreparedInput.Check = { try self.validate(action, binding: binding, context: context) }
         if action.intent == .type && tier == .accessibility {
             let replaceAll = action.fields["mode"]?.stringValue == "replace"

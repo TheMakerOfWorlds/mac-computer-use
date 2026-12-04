@@ -1,7 +1,7 @@
 import MCLContracts
 
 public enum CompactCatalog {
-    public static let instructions = "Background-first. Act on a receipt or window. Points: [x,y] or 'x,y' are global Quartz; {space:window|image,x,y,imageID?} or element ref. Inspect uncertain results; never replay."
+    public static let instructions = "Background-first; pass foreground: true on act for web pages or apps that ignore background input. Act on a receipt or window. Points: [x,y] or 'x,y' are global Quartz; {space:window|image,x,y,imageID?} or element ref. Inspect uncertain results; never replay."
 
     public static func desktopTools() -> [MCPToolDefinition] { desktop }
     public static func browserTools() -> [MCPToolDefinition] { browser }
@@ -59,7 +59,7 @@ public enum CompactCatalog {
 
     private static let act: MCPToolDefinition = {
         let batch = array(reference("#/properties/steps/oneOf/0"), 1...MCLConstants.maxBatchSteps)
-        let schema = object(["receipt": text, "window": text, "requestID": text, "foregroundGrant": text,
+        let schema = object(["receipt": text, "window": text, "requestID": text, "foregroundGrant": text, "foreground": flag,
             "steps": .object(["oneOf": .array([step, batch])])], "steps")
         return .init(name: "act", description: "Act", inputSchema: schema)
     }()

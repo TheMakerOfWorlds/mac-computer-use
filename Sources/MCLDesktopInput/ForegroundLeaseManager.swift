@@ -105,7 +105,10 @@ public actor ForegroundLeaseManager {
         return token
     }
 
-    func acquire(_ target: InputTarget, context: SessionContext, exclusive: Bool, digest: String, token: String?) async throws
+    func acquire(
+        _ target: InputTarget, context: SessionContext, exclusive: Bool, digest: String, token: String?,
+        allowImplicit: Bool = false
+    ) async throws
         -> Lease
     {
         func available() -> Bool {
@@ -127,7 +130,7 @@ public actor ForegroundLeaseManager {
                 else { throw failure(.needsForeground) }
                 grant = stored
             } else {
-                guard allowImplicitForeground else { throw failure(.needsForeground) }
+                guard allowImplicitForeground || allowImplicit else { throw failure(.needsForeground) }
                 grant = nil
             }
             fence = InputFence { [now] in

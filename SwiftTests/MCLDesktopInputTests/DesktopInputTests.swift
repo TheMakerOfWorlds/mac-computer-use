@@ -407,4 +407,32 @@ import Testing
         #expect(result?["outcome"] == .string("dispatched_unverified"))
         #expect(quartz.driver.activations == 0)
     }
+
+    @Test func explicitForegroundSkipsBackgroundTiersWithoutGrant() async {
+        let fixture = Fixture(implicitForeground: false)
+        fixture.driver.acceptedTiers = [.accessibility, .pidQuartz, .controlledForeground]
+        var args = fixture.args(.array([
+            .object(["op": .string("click"), "at": .array([.int(10), .int(20)])]),
+            fixture.press,
+        ]), id: "fg-direct")
+        args["foreground"] = .bool(true)
+        let result = await fixture.act(args)
+        #expect(result?["overallOutcome"] == .string("verified_effect"))
+        #expect(result?["steps"]?.arrayValue?.compactMap { $0["tier"]?.intValue } == [3, 3])
+        #expect(fixture.driver.prepared == [.controlledForeground, .controlledForeground])
+        #expect(fixture.driver.wrote == [.controlledForeground, .controlledForeground])
+
+        var bgArgs = fixture.args(fixture.press, id: "fg-false")
+        bgArgs["foreground"] = .bool(false)
+        let bgResult = await fixture.act(bgArgs)
+        #expect(first(bgResult)?["tier"] == .int(1))
+
+        var deniedArgs = fixture.args(fixture.press, id: "fg-denied")
+        deniedArgs["foreground"] = .bool(true)
+        #expect(first(await fixture.act(deniedArgs, fixture.context(foreground: false)))?["reason"] == .string("foreground_disallowed"))
+
+        var badArgs = fixture.args(fixture.press, id: "fg-bad")
+        badArgs["foreground"] = .string("true")
+        #expect(await fixture.act(badArgs)?["error"] == .string("invalid_request"))
+    }
 }
