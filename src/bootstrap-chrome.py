@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from chrome_leveldb import EXT_ID, read_extension_auth_token
+from native_client import NativeMCPClient, NativeMCPError, click_chrome_button
 from settings import BIN, CHROME, CONFIG, HOME, atomic_write, load, peekaboo_bridge_running, resolved_paths
 
 STORE_URL = f"https://chromewebstore.google.com/detail/{EXT_ID}"
@@ -193,6 +194,9 @@ def bootstrap_profile(
     write_clipboard=_default_write_clipboard,
     fallback_fn=_fallback_pair,
     read_token_fn=read_extension_auth_token,
+    desktop_engine="peekaboo",
+    native_client_factory=NativeMCPClient,
+    clock=time.monotonic,
 ):
     directory = profile["directory"]
     token_path = paths["tokens_dir"] / directory
@@ -205,26 +209,39 @@ def bootstrap_profile(
     opened = []
     try:
         if not has_ext:
-            target = _chrome_app_target(chrome_dir, runner=runner)
             _open_chrome_tab(directory, STORE_URL, runner=runner)
             opened.append("Chrome Web Store")
             sleep_fn(3.0)
-            _run_step(
-                "click-add-to-chrome",
-                _peekaboo_cmd(paths, "click", "Add to Chrome", "--app", target, "--foreground", "--wait-for", "10s"),
-                runner=runner,
-                timeout=20,
-            )
-            sleep_fn(1.5)
-            _run_step(
-                "click-add-extension",
-                _peekaboo_cmd(paths, "click", "Add extension", "--app", target, "--foreground", "--wait-for", "10s"),
-                runner=runner,
-                timeout=20,
-            )
-            deadline = time.monotonic() + 25.0
+            if desktop_engine == "native":
+                ctl = Path(paths["native_app"]) / "Contents/Helpers/lanesctl"
+                step = "native-mcp-connect"
+                try:
+                    with native_client_factory(ctl) as client:
+                        step = "click-add-to-chrome"
+                        click_chrome_button(client, "Add to Chrome", timeout=10.0, clock=clock, sleep_fn=sleep_fn)
+                        sleep_fn(1.5)
+                        step = "click-add-extension"
+                        click_chrome_button(client, "Add extension", timeout=10.0, clock=clock, sleep_fn=sleep_fn)
+                except (OSError, NativeMCPError) as exc:
+                    raise StepFailure(step, str(exc)) from None
+            else:
+                target = _chrome_app_target(chrome_dir, runner=runner)
+                _run_step(
+                    "click-add-to-chrome",
+                    _peekaboo_cmd(paths, "click", "Add to Chrome", "--app", target, "--foreground", "--wait-for", "10s"),
+                    runner=runner,
+                    timeout=20,
+                )
+                sleep_fn(1.5)
+                _run_step(
+                    "click-add-extension",
+                    _peekaboo_cmd(paths, "click", "Add extension", "--app", target, "--foreground", "--wait-for", "10s"),
+                    runner=runner,
+                    timeout=20,
+                )
+            deadline = clock() + 25.0
             while not extension_installed(directory, chrome_dir):
-                if time.monotonic() >= deadline:
+                if clock() >= deadline:
                     raise StepFailure("wait-extension-install", "extension files did not appear in Chrome profile")
                 sleep_fn(1.0)
 
@@ -288,7 +305,12 @@ def bootstrap_all(cfg=None, profile_keys=None, dry_run=False, chrome_dir=CHROME)
         print(f"Would bootstrap {len(pending)} Chrome profile(s): {', '.join(pending)}")
         return 0
 
-    if not os.access(paths["peekaboo_cli"], os.X_OK):
+    engine = cfg.get("desktop_engine", "peekaboo")
+    if engine == "native":
+        ctl = paths["native_app"] / "Contents/Helpers/lanesctl"
+        if not os.access(ctl, os.X_OK):
+            raise ValueError(f"MacControlLanes.app not installed at {paths['native_app']}. Run ./install.sh first.")
+    elif not os.access(paths["peekaboo_cli"], os.X_OK):
         raise ValueError(f"Peekaboo CLI not executable at {paths['peekaboo_cli']}. Run ./install.sh first.")
 
     print(
@@ -297,7 +319,7 @@ def bootstrap_all(cfg=None, profile_keys=None, dry_run=False, chrome_dir=CHROME)
     )
     failures = 0
     for key in pending:
-        status = bootstrap_profile(key, profiles[key], paths, chrome_dir=chrome_dir)
+        status = bootstrap_profile(key, profiles[key], paths, chrome_dir=chrome_dir, desktop_engine=engine)
         if status != "ok":
             failures += 1
     return 0 if failures == 0 else 1
