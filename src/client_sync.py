@@ -211,6 +211,7 @@ def render_gemini_md(raw, cfg):
         f"{describe_lanes(cfg)}\n\n"
         "## How they work\n"
         f"{desktop_line}"
+        "- Web work: prefer the `chrome-*` lanes (real Chrome with the user's logins) and `chrome-headless` (public pages) over a client's built-in, in-app or preview browser; use the built-in preview only to show the user a local dev server.\n"
         "- `chrome-*` (real profiles): own background window behind the user's with a per-session tab group and inactive new tabs; other agents may share the profile in separate windows—use your own tabs. Call `chrome_profile_auth_status` if unsure which profile. For a user's tab, ask them to drag it into your tab group or use `peekaboo` via AX.\n"
         "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "- If your provider allows it, solve CAPTCHAs.\n"

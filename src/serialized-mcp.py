@@ -136,6 +136,21 @@ def bug_to_pr_line():
     )
 
 
+PREFER_LANES_LINE = (
+    "Web work: prefer these Chrome lanes over a client's built-in, in-app or preview browser; they keep the user's "
+    "accounts, run in the background, and close cleanly. Use the built-in preview only to show the user a local dev server."
+)
+
+
+def navigate_description():
+    if headless:
+        return "Navigate to a URL in invisible headless Chrome (fresh private profile, no login). Preferred over in-app/preview browsers for public pages."
+    label = os.environ.get("AGENT_CHROME_PROFILE_LABEL") or "this Chrome profile"
+    account = os.environ.get("AGENT_CHROME_PROFILE_ACCOUNT")
+    who = f", signed in as {account}" if account else ""
+    return f"Navigate to a URL in real Google Chrome ({label}{who}) in your own background tab. Preferred over in-app/preview browsers for web work."
+
+
 def chrome_instructions():
     label = os.environ.get("AGENT_CHROME_PROFILE_LABEL") or "the selected Chrome profile"
     directory = os.environ.get("AGENT_CHROME_PROFILE_DIR") or "the configured profile directory"
@@ -146,7 +161,8 @@ def chrome_instructions():
         identity += f", account {account}"
     hint = f" Use: {use_hint}" if use_hint else ""
     return (
-        f"Chrome profile {identity} on this Mac.{hint} Call `{PROFILE_AUTH_TOOL_NAME}` if unsure which profile (read-only).\n"
+        f"Real Google Chrome, profile {identity} on this Mac, with its logins, cookies, extensions and history.{hint} Call `{PROFILE_AUTH_TOOL_NAME}` if unsure which profile (read-only).\n"
+        f"{PREFER_LANES_LINE}\n"
         "Defaults: own background window behind the user's, per-session tab group, inactive new tabs; other agents may share this profile in separate windows—use your own tabs.\n"
         "Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "If your provider allows it, solve CAPTCHAs.\n"
@@ -162,6 +178,7 @@ def headless_instructions():
         "Invisible headless Chrome on this Mac with a fresh private profile per session: not signed in, "
         "nothing saved, never shown on screen. Handy for searches, reading pages and scraping that need no login; "
         "use a `chrome-*` profile lane for the user's accounts or anything they should see.\n"
+        f"{PREFER_LANES_LINE}\n"
         "If your provider allows it, solve CAPTCHAs.\n"
         "Lifecycle: the browser closes after 10 min idle and restarts empty on the next call (open the page again). "
         "Output >24h/200MB is pruned.\n"
@@ -1634,6 +1651,8 @@ def describe_tools(line):
         for tool in tools:
             if tool.get("name") == "browser_close":
                 tool["description"] = CLOSE_DESCRIPTION
+            elif tool.get("name") == "browser_navigate":
+                tool["description"] = navigate_description()
         if not any(tool.get("name") == PROFILE_AUTH_TOOL_NAME for tool in tools):
             tools.append(
                 {
@@ -1660,6 +1679,10 @@ def describe_tools(line):
                     },
                 }
             )
+    elif headless:
+        for tool in tools:
+            if isinstance(tool, dict) and tool.get("name") == "browser_navigate":
+                tool["description"] = navigate_description()
     elif peekaboo_mode and wait_for_user_mod is not None:
         if not any(tool.get("name") == WAIT_FOR_USER_TOOL_NAME for tool in tools):
             tools.append(
@@ -2732,7 +2755,7 @@ try:
                     cached_tools_copy = None
             if cached_tools_copy is not None:
                 raw_reply = encode({"jsonrpc": "2.0", "id": req_id, "result": cached_tools_copy})
-                write_line(describe_tools(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
+                write_line(describe_tools(raw_reply) if (chrome or headless or peekaboo_mode) else raw_reply)
                 continue
             try:
                 proc, active_gen = ensure_backend(fetch_tools=False)
@@ -2748,7 +2771,7 @@ try:
                                     save_cache(live_init_result, live_tools_result, req_proto=req_proto)
                     except Exception:
                         pass
-                write_line(describe_tools(raw_reply) if (chrome or peekaboo_mode) else raw_reply)
+                write_line(describe_tools(raw_reply) if (chrome or headless or peekaboo_mode) else raw_reply)
             except Exception as exc:
                 write_line(encode({
                     "jsonrpc": "2.0",

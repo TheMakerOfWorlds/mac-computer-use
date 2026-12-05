@@ -460,7 +460,8 @@ class LanesTest(unittest.TestCase):
                 fcntl.flock(owner, fcntl.LOCK_UN)
                 proc.stdin.close()
                 proc.wait(timeout=8)
-        self.assertIn("Chrome profile", result[1]["instructions"])
+        self.assertIn("Real Google Chrome, profile", result[1]["instructions"])
+        self.assertIn("preview browser", result[1]["instructions"])
         self.assertIn("If your provider allows it, solve CAPTCHAs.", result[1]["instructions"])
         self.assertIn("open a PR to TheMakerOfWorlds/mac-control-lanes", result[1]["instructions"])
         self.assertNotIn("browser_wait_for", result[1]["instructions"])
@@ -548,7 +549,7 @@ class LanesTest(unittest.TestCase):
             "    elif req.get('method') == 'tools/call':\n"
             "        result = {'content': [{'type': 'text', 'text': 'done'}]}\n"
             "    else:\n"
-            "        result = {'tools': []}\n"
+            "        result = {'tools': [{'name': 'browser_navigate', 'description': 'Navigate to a URL', 'inputSchema': {'type': 'object'}}]}\n"
             "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)\n"
         )
         env = dict(self.env, AGENT_HEADLESS_IDLE_TIMEOUT="0.4", MCL_LOCK_DIR=str(self.home / "locks"),
@@ -560,7 +561,13 @@ class LanesTest(unittest.TestCase):
         self.addCleanup(client.close)
         client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                      "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
-        self.assertIn("Invisible headless Chrome", client.wait_id(1)["result"]["instructions"])
+        instructions = client.wait_id(1)["result"]["instructions"]
+        self.assertIn("Invisible headless Chrome", instructions)
+        self.assertIn("preview browser", instructions)
+        client.send({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}})
+        (navigate,) = client.wait_id(9)["result"]["tools"]
+        self.assertIn("headless Chrome", navigate["description"])
+        self.assertIn("preview browsers", navigate["description"])
 
         def call(req_id):
             client.send({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",

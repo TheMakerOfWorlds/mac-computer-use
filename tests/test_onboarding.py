@@ -152,6 +152,7 @@ class OnboardingTest(unittest.TestCase):
         instructions = self.guidance.read_text()
         self.assertIn("`lab-chrome-headless-ci`: Headless Chrome worker", instructions)
         self.assertIn("own background window behind the user's", instructions)
+        self.assertIn("over a client's built-in, in-app or preview browser", instructions)
         self.assertNotIn("`peekaboo-lab`", instructions)
 
     def test_new_browser_only_config_matches_detected_profile_plan_and_stays_quiet(self):
