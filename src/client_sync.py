@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -30,11 +32,13 @@ MD_END = "<!-- END mac-control-lanes -->"
 
 def targets(cfg):
     found = {}
+    configs = []  # (kind, path as the client names it); a symlinked config still sits in the client's own folder
 
     def add(kind, path, present=False):
         path = Path(path).expanduser()
         if present or path.exists() or (path.parent != HOME and path.parent.is_dir()):
             found[path.resolve()] = kind
+            configs.append((kind, path))
 
     add("json", HOME / ".claude.json", (HOME / ".claude").is_dir() or bool(shutil.which("claude")))
     add("codex", HOME / ".codex/config.toml", bool(shutil.which("codex")))
@@ -71,11 +75,11 @@ def targets(cfg):
     # The shared guidance also goes into each client's own instruction file (CLAUDE.md, AGENTS.md, GEMINI.md),
     # so agents see it in every session, whichever browser they use and whether or not the client shows MCP
     # server instructions.
-    for path, kind in list(found.items()):
+    for kind, path in list(configs):
         if kind == "codex":
             add("gemini_md", path.parent / "AGENTS.md", True)
         elif kind == "json" and path.name == ".claude.json":
-            claude_home = HOME / ".claude" if path.parent == HOME.resolve() else path.parent
+            claude_home = HOME / ".claude" if path.parent in (HOME, HOME.resolve()) else path.parent
             if claude_home.is_dir():
                 add("gemini_md", claude_home / "CLAUDE.md", True)
         elif kind == "json" and path.name == "settings.json" and path.parent.name == ".gemini":
@@ -223,11 +227,11 @@ def render_gemini_md(raw, cfg):
         f"{describe_lanes(cfg)}\n\n"
         "## How they work\n"
         f"{desktop_line}"
-        "- Web work: prefer the `chrome-*` lanes (real Chrome with the user's logins) and `chrome-headless` (public pages) over a client's built-in, in-app or preview browser; use the built-in preview only to show the user a local dev server.\n"
+        "- Browser work (clicking, logins, pages that need a real browser): use the `chrome-*` lanes (real Chrome with the user's logins) or `chrome-headless` (public pages) rather than a client's built-in, in-app or preview browser, unless the user asks for that one. Plain lookups can stay on web search/fetch.\n"
         "- `chrome-*` (real profiles): own background window behind the user's with a per-session tab group and inactive new tabs; other agents may share the profile in separate windows—use your own tabs. Call `chrome_profile_auth_status` if unsure which profile. For a user's tab, ask them to drag it into your tab group or use `peekaboo` via AX.\n"
         "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "- If your provider allows it, solve CAPTCHAs.\n"
-        "- Verification codes (text/SMS, iMessage, email, Apple device prompt), in any browser including built-in/preview ones: codes sent to the user's phone or email normally reach this Mac, so get them yourself before asking. Check Messages (`~/plugins/imessage-agent` `search`/`chats` if present, or the Messages app via `peekaboo`), the account's email (email tools or its inbox in Chrome), and Notification Center or on-screen Apple prompts via `peekaboo`; allow ~30-60 s and resend once if nothing arrives. Only after that, or for a phone-only step (authenticator app, push approval, voice call), ask the user, and keep other work going. Close what you opened.\n"
+        "- Verification codes (text/SMS, iMessage, email, Apple device prompt), in any browser including built-in/preview ones: codes sent to the user's phone or email normally reach this Mac, so get them yourself before asking. Pick text or email if the site offers a choice, then check Messages (`~/plugins/imessage-agent` `search` if it can read them, else the Messages app via `peekaboo`), the account's email (email tools or its inbox in Chrome), and Notification Center or an on-screen Apple prompt via `peekaboo` (click Allow on the prompt for your sign-in, then read the code). Use only a code that arrived after you requested it; allow ~30-60 s and resend once if nothing arrives. Only after that, or for a phone-only step (authenticator app, push approval, voice call), ask the user, once you have done what else you can, and say what you tried. Close what you opened.\n"
         "- TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
         "- Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
         "- Cleanup: close tabs, windows, and apps you opened only for the task (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h is pruned.\n"
@@ -255,14 +259,19 @@ def render_gemini_md(raw, cfg):
 def plan(cfg, servers):
     changes = []
     for path, kind in targets(cfg).items():
+        if kind == "gemini_md":
+            # Instruction files are the user's own text: one we cannot read or merge is skipped, never fatal.
+            try:
+                raw = path.read_bytes() if path.exists() else None
+                new = render_gemini_md(raw, cfg)
+            except (ValueError, OSError) as error:
+                print(f"Skipping instructions in {path}: {error}", file=sys.stderr)
+                continue
+            changes.append((path, raw, new))
+            continue
         raw = path.read_bytes() if path.exists() else None
         try:
-            if kind == "codex":
-                new = render_codex(raw, servers)
-            elif kind == "gemini_md":
-                new = render_gemini_md(raw, cfg)
-            else:
-                new = render_json(raw, servers)
+            new = render_codex(raw, servers) if kind == "codex" else render_json(raw, servers)
         except (ValueError, TypeError, AttributeError) as error:
             raise ValueError(f"Cannot merge {path}: {error}") from None
         changes.append((path, raw, new))
@@ -272,6 +281,20 @@ def plan(cfg, servers):
 def apply(changes):
     for path, original, new in changes:
         if original == new:
+            continue
+        if path.suffix == ".md":
+            # An instruction file edited meanwhile, or not writable, waits for the next run instead of failing this one.
+            try:
+                if (path.read_bytes() if path.exists() else None) != original:
+                    raise ValueError("changed during installation")
+                mode = 0o600
+                if original is not None:
+                    mode = stat.S_IMODE(path.stat().st_mode)  # keep the user's own file permissions
+                    backup = _backup(path, original)
+                    print(f"Backup of {path}: {backup}")
+                atomic_write(path, new, mode)
+            except (ValueError, OSError) as error:
+                print(f"Skipping instructions in {path}: {error}", file=sys.stderr)
             continue
         if (path.read_bytes() if path.exists() else None) != original:
             raise ValueError(f"{path} changed during installation. Rerun to merge its current contents")

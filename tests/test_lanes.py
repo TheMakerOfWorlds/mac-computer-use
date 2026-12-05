@@ -9,6 +9,7 @@ import queue
 import select
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,44 @@ class LanesTest(unittest.TestCase):
         self.assertIn(b"Keep me.", merged_md)
         self.assertIn(b"open a PR to TheMakerOfWorlds/mac-control-lanes", merged_md)
         self.assertEqual(client_sync.render_gemini_md(merged_md, cfg), merged_md)
+
+    def test_instruction_files_follow_the_client_folder_and_never_fail(self):
+        home = self.home
+        (home / ".claude").mkdir()
+        (home / ".codex").mkdir()
+        dotfiles = home / "dotfiles"
+        dotfiles.mkdir()
+        (dotfiles / "config.toml").write_text("")
+        (home / ".codex/config.toml").symlink_to(dotfiles / "config.toml")
+        claude_md = home / ".claude/CLAUDE.md"
+        agents = home / ".codex/AGENTS.md"
+        broken = "mine\n<!-- BEGIN mac-control-lanes -->\n"
+        claude_md.write_text(broken)
+        agents.write_text("# Mine\n")
+        agents.chmod(0o644)
+        cfg = settings.load(ROOT / "config.example.toml")
+        err = io.StringIO()
+        with patch.object(client_sync, "HOME", home), patch.object(client_sync, "CONF", home / "conf"), \
+                patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "", "CODEX_HOME": ""}), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            found = client_sync.targets(cfg)
+            # A symlinked config still gets its instruction file in the client's own folder.
+            self.assertEqual(found.get(agents), "gemini_md")
+            self.assertNotIn(dotfiles / "AGENTS.md", found)
+            self.assertEqual(found.get(claude_md), "gemini_md")
+            changes = [c for c in client_sync.plan(cfg, settings.lanes(cfg)) if c[0].suffix == ".md"]
+            self.assertTrue(all(home in c[0].parents for c in changes))
+            client_sync.apply(changes)
+            # An instruction file edited between planning and writing is left for the next run.
+            client_sync.apply([(agents, b"stale", b"new")])
+        # Broken markers skip that one file instead of failing the install.
+        self.assertIn(f"Skipping instructions in {claude_md}", err.getvalue())
+        self.assertEqual(claude_md.read_text(), broken)
+        self.assertNotIn(claude_md, [c[0] for c in changes])
+        merged = agents.read_text()
+        self.assertTrue(merged.startswith("# Mine\n"))
+        self.assertIn("get them yourself before asking", merged)
+        self.assertEqual(stat.S_IMODE(agents.stat().st_mode), 0o644)
 
     def test_collision_and_stale_file(self):
         servers = settings.lanes({})
@@ -769,6 +808,14 @@ class LanesTest(unittest.TestCase):
                         "arguments": {"text": "Page URL: https://example.org/mfa\nEnter the 6-digit verification code we sent via SMS"},
                     },
                 },
+                {
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_snapshot",
+                        "arguments": {"text": "Page URL: https://example.org/mfa\nEnter the 6-digit verification code we sent via SMS"},
+                    },
+                },
             ],
             extra_env={
                 "AGENT_CHROME_PROFILE_LABEL": "Main",
@@ -795,11 +842,17 @@ class LanesTest(unittest.TestCase):
         mfa_notice = "\n".join(c["text"] for c in chrome_res[3]["content"])
         self.assertIn("2FA / verification code detected on example.org", mfa_notice)
         self.assertIn("imessage-agent", mfa_notice)
-        self.assertIn("Get the code yourself first", mfa_notice)
+        self.assertIn("If the page is asking you for a code, get the code yourself first", mfa_notice)
+        self.assertIn("Use only a code that arrived after you requested it", mfa_notice)
         self.assertIn("Ask the user only after that", mfa_notice)
         self.assertNotIn("user notified", mfa_notice)
         for forbidden in ("browser_wait_for", "do not", "bypass", "wait"):
             self.assertNotIn(forbidden, mfa_notice.lower())
+
+        # The same code page again gets a one-line reminder, not the whole note.
+        repeat_notice = "\n".join(c["text"] for c in chrome_res[4]["content"])
+        self.assertIn("2FA / verification code detected on example.org (steps are in the earlier note)", repeat_notice)
+        self.assertNotIn("imessage-agent", repeat_notice)
 
         peek_res = exchange(
             "--peekaboo",
@@ -849,6 +902,8 @@ class LanesTest(unittest.TestCase):
         self.assertIn("imessage-agent", md)
         self.assertIn("get them yourself before asking", md)
         self.assertIn("including built-in/preview ones", md)
+        self.assertIn("Use only a code that arrived after you requested it", md)
+        self.assertIn("unless the user asks for that one", md)
         self.assertIn("Click Allow for trusted apps".lower(), md.lower())
         self.assertIn("autofill", md)
         for forbidden in ("browser_wait_for", "never click", "solve/bypass", "wait for the human"):

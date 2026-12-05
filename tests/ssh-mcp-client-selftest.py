@@ -12,6 +12,7 @@ CLIENT = sys.argv[1] if len(sys.argv) > 1 else str(HERE.parent / "src/ssh-mcp-cl
 COMMAND = [sys.executable, "-I", str(HERE / "fake-server.py")]
 fixture_home = tempfile.TemporaryDirectory()
 os.environ["HOME"] = fixture_home.name
+os.environ["FAKE_SERVER_INSTRUCTIONS"] = "Fixture control on this Mac."
 failures = []
 
 def check(label, ok, detail=""):
@@ -97,6 +98,7 @@ lane = Lane("selftest-live", "ssh-run-local")
 init, took = lane.start()
 check("initialize is the live server", init.get("serverInfo", {}).get("name") == "fixture", "(%.2fs)" % took)
 check("offline note in instructions", "not always online" in init.get("instructions", ""))
+check("lane text names the other Mac", "Fixture control on Test Mac." in init.get("instructions", "") and "on this Mac" not in init.get("instructions", ""))
 lane.send("tools/list", {}, 2); lane.send("tools/list", {}, 3)
 first, second = lane.wait(2), lane.wait(3)
 check("two tool-list requests at once both answered", bool(first and second) and len(first["result"]["tools"]) == 2 and len(second["result"]["tools"]) == 2)

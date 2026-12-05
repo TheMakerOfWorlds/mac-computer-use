@@ -1,5 +1,6 @@
 """A deterministic stdio MCP server for lock and reconnect tests."""
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,8 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
                   "serverInfo": {"name": "fixture", "version": "1"}}
+        if os.environ.get("FAKE_SERVER_INSTRUCTIONS"):
+            result["instructions"] = os.environ["FAKE_SERVER_INSTRUCTIONS"]
     elif method == "tools/list":
         result = {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("permissions", "sleep")]}
     elif method == "tools/call":

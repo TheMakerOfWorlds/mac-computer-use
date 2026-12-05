@@ -540,7 +540,8 @@ def forward(message, line, method=None):
 
 def with_note(result):
     result = copy.deepcopy(result)
-    existing = result.get("instructions") or ""
+    # The lane's own text is written on the other Mac, where "this Mac" means that one.
+    existing = (result.get("instructions") or "").replace(" on this Mac", f" on {label}")
     result["instructions"] = f"{existing}\n\n{LANE_NOTE}" if existing else LANE_NOTE
     tools = result.setdefault("capabilities", {}).setdefault("tools", {})
     tools["listChanged"] = True

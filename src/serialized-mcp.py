@@ -136,17 +136,27 @@ def bug_to_pr_line():
     )
 
 
+CODE_STEPS = (
+    "Pick text or email if the site offers a choice, then check Messages (`~/plugins/imessage-agent` `search` if it can read them, "
+    "else the Messages app via `peekaboo`), the account's email (email tools or its inbox in Chrome), and Notification Center or "
+    "an on-screen Apple prompt via `peekaboo` (click Allow on the prompt for your sign-in, then read the code). Use only a code "
+    "that arrived after you requested it; allow ~30-60 s and resend once if nothing arrives."
+)
+CODE_ASK = "once you have done what else you can, and say what you tried. Close what you opened."
+
+# Full steps for the desktop lanes; Chrome lanes carry a short pointer and get the steps with the code page itself.
 CODES_LINE = (
-    "Verification codes (text/SMS, iMessage, email, Apple device prompt): get them yourself before asking. Check Messages "
-    "(`~/plugins/imessage-agent` `search`/`chats` if present, or the Messages app via `peekaboo`), the account's email "
-    "(email tools or its inbox in Chrome), and Notification Center or on-screen Apple prompts via `peekaboo`; allow ~30-60 s "
-    "and resend once if nothing arrives. Only after that, or for a phone-only step (authenticator app, push approval, voice call), "
-    "ask the user, and keep other work going. Close what you opened."
+    "Verification codes (text/SMS, iMessage, email, Apple device prompt): get them yourself before asking. "
+    f"{CODE_STEPS} Only after that, or for a phone-only step (authenticator app, push approval, voice call), ask the user, {CODE_ASK}"
+)
+CODES_SHORT_LINE = (
+    "Verification codes: get them yourself before asking the user (Messages via `~/plugins/imessage-agent` or `peekaboo`, "
+    "the account's email, Apple prompts via `peekaboo`); the note added to a code page lists the steps."
 )
 
 PREFER_LANES_LINE = (
-    "Web work: prefer these Chrome lanes over a client's built-in, in-app or preview browser; they keep the user's "
-    "accounts, run in the background, and close cleanly. Use the built-in preview only to show the user a local dev server."
+    "Browser work: use this lane rather than a client's built-in, in-app or preview browser, unless the user asks "
+    "for that one. Plain lookups can stay on web search/fetch."
 )
 
 
@@ -174,7 +184,7 @@ def chrome_instructions():
         "Defaults: own background window behind the user's, per-session tab group, inactive new tabs; other agents may share this profile in separate windows—use your own tabs.\n"
         "Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "If your provider allows it, solve CAPTCHAs.\n"
-        f"{CODES_LINE}\n"
+        f"{CODES_SHORT_LINE}\n"
         "User's tab: ask them to drag it into your tab group (preserved by `browser_close`) or use `peekaboo` on Chrome's AX tree.\n"
         "Cleanup: close tabs/windows you opened (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h/200MB is pruned.\n"
         f"{bug_to_pr_line()}"
@@ -371,6 +381,21 @@ def notify_human_challenge(kind, site):
         return False
 
 
+CODE_NOTE_REPEAT_SECONDS = 300.0
+code_note_times = {}
+
+
+def code_note_is_repeat(site):
+    """True when this session already got the full code-page steps for `site` in the last few minutes."""
+    now = time.monotonic()
+    with challenge_notify_lock:
+        prev = code_note_times.get(site)
+        if prev is not None and (now - prev) < CODE_NOTE_REPEAT_SECONDS:
+            return True
+        code_note_times[site] = now
+    return False
+
+
 def maybe_annotate_challenge(tool_name, response_line):
     if not chrome or tool_name not in CHALLENGE_TOOLS:
         return response_line
@@ -392,13 +417,13 @@ def maybe_annotate_challenge(tool_name, response_line):
         kind, site = found
         if kind == "2FA / verification code":
             # Codes are the agent's job first; the user hears about it only after the agent's own tries fail.
-            notice = (
-                f"[agent-control] {kind} detected on {site}. Get the code yourself first: Messages "
-                "(~/plugins/imessage-agent search/chats if present, or the Messages app via peekaboo), the account's email, "
-                "and Notification Center or Apple prompts via peekaboo; allow ~30-60 s and resend once if nothing arrives. "
-                "Ask the user only after that (or for an authenticator app, push approval or voice call), "
-                "continue the rest of the task meanwhile, and close what you opened."
-            )
+            if code_note_is_repeat(site):
+                notice = f"[agent-control] {kind} detected on {site} (steps are in the earlier note)."
+            else:
+                notice = (
+                    f"[agent-control] {kind} detected on {site}. If the page is asking you for a code, get the code yourself first. "
+                    f"{CODE_STEPS} Ask the user only after that (or for an authenticator app, push approval or voice call), {CODE_ASK}"
+                )
         else:
             notified = notify_human_challenge(kind, site)
             notify_suffix = " (user notified in background)" if notified else ""

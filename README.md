@@ -116,6 +116,8 @@ Install and pair independently on the second Mac. Configure a host alias in `~/.
 | Antigravity provider instances | `~/.t3/userdata/providers/antigravity/*/config/mcp_config.json` and `GEMINI.md` |
 | Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` |
 
+The installer also keeps a short how-to-use section in each client's own instruction file, so agents see it in every session: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md` (and the same files under `CLAUDE_CONFIG_DIR` / `CODEX_HOME`). It only touches the text between `<!-- BEGIN mac-control-lanes -->` and `<!-- END mac-control-lanes -->`; everything else in the file is left as it is, and a file it cannot read or merge is skipped.
+
 Before modifying any existing client file, `install.sh` saves a mode-`0600` backup in `~/.config/mac-control-lanes/backups/`. See [MIGRATION.md](MIGRATION.md) for converting an existing manual setup and [CONTRIBUTING.md](CONTRIBUTING.md) for the PR workflow.
 
 ## Developing and licensing
