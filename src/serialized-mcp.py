@@ -136,6 +136,14 @@ def bug_to_pr_line():
     )
 
 
+CODES_LINE = (
+    "Verification codes (text/SMS, iMessage, email, Apple device prompt): get them yourself before asking. Check Messages "
+    "(`~/plugins/imessage-agent` `search`/`chats` if present, or the Messages app via `peekaboo`), the account's email "
+    "(email tools or its inbox in Chrome), and Notification Center or on-screen Apple prompts via `peekaboo`; allow ~30-60 s "
+    "and resend once if nothing arrives. Only after that, or for a phone-only step (authenticator app, push approval, voice call), "
+    "ask the user, and keep other work going. Close what you opened."
+)
+
 PREFER_LANES_LINE = (
     "Web work: prefer these Chrome lanes over a client's built-in, in-app or preview browser; they keep the user's "
     "accounts, run in the background, and close cleanly. Use the built-in preview only to show the user a local dev server."
@@ -166,7 +174,7 @@ def chrome_instructions():
         "Defaults: own background window behind the user's, per-session tab group, inactive new tabs; other agents may share this profile in separate windows—use your own tabs.\n"
         "Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "If your provider allows it, solve CAPTCHAs.\n"
-        "2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"
+        f"{CODES_LINE}\n"
         "User's tab: ask them to drag it into your tab group (preserved by `browser_close`) or use `peekaboo` on Chrome's AX tree.\n"
         "Cleanup: close tabs/windows you opened (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h/200MB is pruned.\n"
         f"{bug_to_pr_line()}"
@@ -201,6 +209,7 @@ def native_instructions():
         "pass `foreground: true` to `act` for web pages or apps that ignore background input.\n"
         "Windows: restore minimized/off-screen windows with `manage` before acting; re-`observe` before retrying an unconfirmed action.\n"
         "TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
+        f"{CODES_LINE}\n"
         "Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
         "Cleanup: close windows/apps you launched only for the task (e.g. Messages after fetching a 2FA code); leave open only if the user needs them and say which.\n"
         f"{bug_to_pr_line()}"
@@ -214,6 +223,7 @@ def peekaboo_instructions():
         "Foreground: pass `foreground: true` (or `capture_focus: \"foreground\"`) when foreground input is needed or a background call fails.\n"
         "Windows: restore minimized/off-screen windows by `window_id` (or `focus` in Stage Manager) before clicking; re-read `inspect_ui` before retrying an unconfirmed click.\n"
         "TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
+        f"{CODES_LINE}\n"
         "Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
         "Cleanup: close windows/apps you launched only for the task (e.g. Messages after fetching a 2FA code); leave open only if the user needs them and say which.\n"
         "Lifecycle: idle backend stops after 10 min (restarts lazily; re-snapshot if expired); temp captures >24h are pruned; also handles a user's unattached Chrome tab via AX.\n"
@@ -380,15 +390,18 @@ def maybe_annotate_challenge(tool_name, response_line):
         if not found:
             return response_line
         kind, site = found
-        notified = notify_human_challenge(kind, site)
-        notify_suffix = " (user notified in background)" if notified else ""
         if kind == "2FA / verification code":
+            # Codes are the agent's job first; the user hears about it only after the agent's own tries fail.
             notice = (
-                f"[agent-control] {kind} detected on {site}{notify_suffix}. "
-                "Fetch the code via ~/plugins/imessage-agent (if present), Messages via peekaboo, or email tools, "
-                "enter it, and close what you opened. If no code arrives, note it and continue the rest of the task."
+                f"[agent-control] {kind} detected on {site}. Get the code yourself first: Messages "
+                "(~/plugins/imessage-agent search/chats if present, or the Messages app via peekaboo), the account's email, "
+                "and Notification Center or Apple prompts via peekaboo; allow ~30-60 s and resend once if nothing arrives. "
+                "Ask the user only after that (or for an authenticator app, push approval or voice call), "
+                "continue the rest of the task meanwhile, and close what you opened."
             )
         else:
+            notified = notify_human_challenge(kind, site)
+            notify_suffix = " (user notified in background)" if notified else ""
             notice = (
                 f"[agent-control] {kind} detected on {site}{notify_suffix}. "
                 "If your provider allows it, solve CAPTCHAs. Otherwise note it and continue the rest of the task."

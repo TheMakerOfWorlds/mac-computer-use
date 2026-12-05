@@ -182,6 +182,7 @@ class NativeDesktopTest(unittest.TestCase):
         self.assertIn("`foreground: true` to `act`", text)
         self.assertIn("TCC prompts: click Allow", text)
         self.assertIn("wait_for_user", text)
+        self.assertIn("Verification codes (text/SMS, iMessage, email, Apple device prompt): get them yourself before asking", text)
         reply = call(2, "tools/call", {"name": "observe", "arguments": {}})["result"]
         self.assertEqual(reply["content"][0]["text"], "ok")
         # The element tree lives in the text; clients that prefer structuredContent would hide it.

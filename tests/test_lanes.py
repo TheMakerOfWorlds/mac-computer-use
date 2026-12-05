@@ -80,7 +80,11 @@ class LanesTest(unittest.TestCase):
         result = subprocess.check_output([str(ROOT / "install.sh"), "--dry-run"], env=env, text=True)
         self.assertIn(str(claude_dir / ".claude.json"), result)
         self.assertIn(str(codex_home / "config.toml"), result)
+        # Each client's own instruction file gets the shared guidance too (Codex hides MCP server instructions).
+        self.assertIn(str(claude_dir / "CLAUDE.md"), result)
+        self.assertIn(str(codex_home / "AGENTS.md"), result)
         self.assertFalse((claude_dir / ".claude.json").exists())
+        self.assertFalse((codex_home / "AGENTS.md").exists())
 
     def test_codex_render_keeps_user_fields_on_managed_servers(self):
         servers = {"chrome-a": {"command": "/x/agent-chrome-mcp", "args": ["a"]}}
@@ -777,6 +781,7 @@ class LanesTest(unittest.TestCase):
         self.assertIn("Main (Default), account user@example.org", chrome_inst)
         self.assertIn("If your provider allows it, solve CAPTCHAs.", chrome_inst)
         self.assertIn("imessage-agent", chrome_inst)
+        self.assertIn("get them yourself before asking", chrome_inst)
         self.assertIn("autofill", chrome_inst)
         for forbidden in ("browser_wait_for", "do not solve", "bypass", "never click", "wait for"):
             self.assertNotIn(forbidden, chrome_inst.lower())
@@ -790,6 +795,9 @@ class LanesTest(unittest.TestCase):
         mfa_notice = "\n".join(c["text"] for c in chrome_res[3]["content"])
         self.assertIn("2FA / verification code detected on example.org", mfa_notice)
         self.assertIn("imessage-agent", mfa_notice)
+        self.assertIn("Get the code yourself first", mfa_notice)
+        self.assertIn("Ask the user only after that", mfa_notice)
+        self.assertNotIn("user notified", mfa_notice)
         for forbidden in ("browser_wait_for", "do not", "bypass", "wait"):
             self.assertNotIn(forbidden, mfa_notice.lower())
 
@@ -810,6 +818,7 @@ class LanesTest(unittest.TestCase):
         peek_inst = peek_res[1]["instructions"]
         self.assertLessEqual(len(peek_inst.splitlines()), 10)
         self.assertIn("Click Allow for trusted apps".lower(), peek_inst.lower())
+        self.assertIn("get them yourself before asking", peek_inst)
         self.assertIn("open a PR to TheMakerOfWorlds/mac-control-lanes", peek_inst)
         for forbidden in ("never click", "wait for the user", "do not click"):
             self.assertNotIn(forbidden, peek_inst.lower())
@@ -823,12 +832,13 @@ class LanesTest(unittest.TestCase):
         # Give background notification subprocesses a brief moment to flush
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            if notify_log.exists() and len(notify_log.read_text().splitlines()) >= 3:
+            if notify_log.exists() and len(notify_log.read_text().splitlines()) >= 2:
                 break
             time.sleep(0.05)
         notif_text = notify_log.read_text()
         self.assertIn("reCAPTCHA on example.org", notif_text)
-        self.assertIn("2FA / verification code on example.org", notif_text)
+        # A code page does not ping the user; the agent fetches the code itself first.
+        self.assertNotIn("2FA", notif_text)
         self.assertIn("macOS privacy prompt", notif_text)
         self.assertNotIn("will not click", notif_text.lower())
 
@@ -837,6 +847,8 @@ class LanesTest(unittest.TestCase):
         md = client_sync.render_gemini_md(b"", cfg).decode()
         self.assertIn("If your provider allows it, solve CAPTCHAs.", md)
         self.assertIn("imessage-agent", md)
+        self.assertIn("get them yourself before asking", md)
+        self.assertIn("including built-in/preview ones", md)
         self.assertIn("Click Allow for trusted apps".lower(), md.lower())
         self.assertIn("autofill", md)
         for forbidden in ("browser_wait_for", "never click", "solve/bypass", "wait for the human"):

@@ -68,6 +68,18 @@ def targets(cfg):
             if not Path(path).expanduser().is_absolute():
                 raise ValueError("Extra client paths must be absolute or start with ~/")
             add(kind, path, True)
+    # The shared guidance also goes into each client's own instruction file (CLAUDE.md, AGENTS.md, GEMINI.md),
+    # so agents see it in every session, whichever browser they use and whether or not the client shows MCP
+    # server instructions.
+    for path, kind in list(found.items()):
+        if kind == "codex":
+            add("gemini_md", path.parent / "AGENTS.md", True)
+        elif kind == "json" and path.name == ".claude.json":
+            claude_home = HOME / ".claude" if path.parent == HOME.resolve() else path.parent
+            if claude_home.is_dir():
+                add("gemini_md", claude_home / "CLAUDE.md", True)
+        elif kind == "json" and path.name == "settings.json" and path.parent.name == ".gemini":
+            add("gemini_md", path.parent / "GEMINI.md", True)
     return found
 
 
@@ -215,7 +227,7 @@ def render_gemini_md(raw, cfg):
         "- `chrome-*` (real profiles): own background window behind the user's with a per-session tab group and inactive new tabs; other agents may share the profile in separate windows—use your own tabs. Call `chrome_profile_auth_status` if unsure which profile. For a user's tab, ask them to drag it into your tab group or use `peekaboo` via AX.\n"
         "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "- If your provider allows it, solve CAPTCHAs.\n"
-        "- 2FA/SMS: fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.\n"
+        "- Verification codes (text/SMS, iMessage, email, Apple device prompt), in any browser including built-in/preview ones: codes sent to the user's phone or email normally reach this Mac, so get them yourself before asking. Check Messages (`~/plugins/imessage-agent` `search`/`chats` if present, or the Messages app via `peekaboo`), the account's email (email tools or its inbox in Chrome), and Notification Center or on-screen Apple prompts via `peekaboo`; allow ~30-60 s and resend once if nothing arrives. Only after that, or for a phone-only step (authenticator app, push approval, voice call), ask the user, and keep other work going. Close what you opened.\n"
         "- TCC prompts: click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.\n"
         "- Need the user (password sheet, toggle)? Call `wait_for_user` instead of stopping; keep other work going.\n"
         "- Cleanup: close tabs, windows, and apps you opened only for the task (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h is pruned.\n"
@@ -231,7 +243,7 @@ def render_gemini_md(raw, cfg):
     ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == MD_END]
     if starts or ends:
         if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
-            raise ValueError("Invalid mac-control-lanes markers in GEMINI.md")
+            raise ValueError("Invalid mac-control-lanes markers")
         del lines[starts[0] : ends[0] + 1]
         prefix = "".join(lines)
     else:

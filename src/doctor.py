@@ -325,7 +325,7 @@ def main():
                 check(False, str(error))
         changes = client_sync.plan(cfg, lanes(cfg))
         for path, old, new in changes:
-            if path.name == "GEMINI.md" and old != new:
+            if path.suffix == ".md" and old != new:
                 print(f"INFO Instructions in {path} differ (run ./install.sh to refresh)")
             else:
                 check(old == new, f"Registered servers in {path}")
