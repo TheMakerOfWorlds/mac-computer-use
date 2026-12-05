@@ -341,24 +341,43 @@ def detect_human_challenge(text):
     return None
 
 
-def notify_human_challenge(kind, site):
-    if os.environ.get("AGENT_CHALLENGE_NO_NOTIFY", "").strip().lower() in ("1", "true", "yes"):
-        return False
+CHALLENGE_STUCK_SIGHTINGS = 3
+CHALLENGE_FORGET_SECONDS = 900.0
+challenge_seen = {}  # site -> the challenge the agent is currently facing there
+
+
+def challenge_is_stuck(kind, site):
+    """True once per challenge: it is still on `site` after the agent has had time and several looks to clear it."""
     try:
-        cooldown = float(os.environ.get("AGENT_CHALLENGE_NOTIFY_COOLDOWN", "60"))
+        stuck_after = max(0.0, float(os.environ.get("AGENT_CHALLENGE_STUCK_SECONDS", "180")))
     except ValueError:
-        cooldown = 60.0
-    key = (site, kind)
+        stuck_after = 180.0
     now = time.monotonic()
     with challenge_notify_lock:
-        prev = challenge_notify_times.get(key)
-        if prev is not None and (now - prev) < cooldown:
+        seen = challenge_seen.get(site)
+        if seen is None or seen["kind"] != kind or (now - seen["last"]) > CHALLENGE_FORGET_SECONDS:
+            challenge_seen[site] = {"kind": kind, "first": now, "last": now, "count": 1, "notified": False}
             return False
-        challenge_notify_times[key] = now
+        seen["last"] = now
+        seen["count"] += 1
+        if seen["notified"] or seen["count"] < CHALLENGE_STUCK_SIGHTINGS or (now - seen["first"]) < stuck_after:
+            return False
+        seen["notified"] = True
+        return True
 
+
+def challenge_cleared(site):
+    with challenge_notify_lock:
+        challenge_seen.pop(site, None)
+
+
+def notify_human_challenge(kind, site):
+    """Tell the user about a challenge the agent could not get past; never on first sight."""
+    if os.environ.get("AGENT_CHALLENGE_NO_NOTIFY", "").strip().lower() in ("1", "true", "yes"):
+        return False
     label = os.environ.get("AGENT_CHROME_PROFILE_LABEL") or os.environ.get("AGENT_CHROME_PROFILE_DIR") or "Chrome"
-    title = f"Challenge detected ({label})"
-    body = f"{kind} on {site} in the agent's Chrome window."
+    title = f"Agent is stuck ({label})"
+    body = f"{kind} on {site} is still there after the agent's own tries, in its Chrome window."
     test_cmd = os.environ.get("AGENT_CHALLENGE_NOTIFY_CMD")
     try:
         if test_cmd:
@@ -413,10 +432,12 @@ def maybe_annotate_challenge(tool_name, response_line):
         )
         found = detect_human_challenge(combined)
         if not found:
+            challenge_cleared(extract_site_from_text(combined))
             return response_line
         kind, site = found
         if kind == "2FA / verification code":
-            # Codes are the agent's job first; the user hears about it only after the agent's own tries fail.
+            # Codes are the agent's job first; it asks the user itself once its own tries fail, so no notification here.
+            challenge_cleared(site)  # a code page means any CAPTCHA before it is behind the agent
             if code_note_is_repeat(site):
                 notice = f"[agent-control] {kind} detected on {site} (steps are in the earlier note)."
             else:
@@ -424,12 +445,18 @@ def maybe_annotate_challenge(tool_name, response_line):
                     f"[agent-control] {kind} detected on {site}. If the page is asking you for a code, get the code yourself first. "
                     f"{CODE_STEPS} Ask the user only after that (or for an authenticator app, push approval or voice call), {CODE_ASK}"
                 )
-        else:
-            notified = notify_human_challenge(kind, site)
-            notify_suffix = " (user notified in background)" if notified else ""
+        elif challenge_is_stuck(kind, site):
+            # The user hears about a CAPTCHA only when it is still there after the agent's own tries.
+            suffix = "; the user has been notified in the background" if notify_human_challenge(kind, site) else ""
             notice = (
-                f"[agent-control] {kind} detected on {site}{notify_suffix}. "
-                "If your provider allows it, solve CAPTCHAs. Otherwise note it and continue the rest of the task."
+                f"[agent-control] {kind} is still on {site} after several tries{suffix}. "
+                "Continue the rest of the task and look again later."
+            )
+        else:
+            hint = " A Cloudflare check often clears by itself; look again after a few seconds." if kind == "Cloudflare verification" else ""
+            notice = (
+                f"[agent-control] {kind} detected on {site}. "
+                f"If your provider allows it, solve CAPTCHAs.{hint} Otherwise note it and continue the rest of the task."
             )
         content.append({"type": "text", "text": notice})
         return encode(reply)

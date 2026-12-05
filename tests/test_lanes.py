@@ -885,15 +885,39 @@ class LanesTest(unittest.TestCase):
         # Give background notification subprocesses a brief moment to flush
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            if notify_log.exists() and len(notify_log.read_text().splitlines()) >= 2:
+            if notify_log.exists() and len(notify_log.read_text().splitlines()) >= 1:
                 break
             time.sleep(0.05)
+        time.sleep(0.3)
         notif_text = notify_log.read_text()
-        self.assertIn("reCAPTCHA on example.org", notif_text)
-        # A code page does not ping the user; the agent fetches the code itself first.
+        # First sight of a CAPTCHA or a code page does not ping the user; the agent tries by itself first.
+        self.assertNotIn("reCAPTCHA", notif_text)
         self.assertNotIn("2FA", notif_text)
         self.assertIn("macOS privacy prompt", notif_text)
         self.assertNotIn("will not click", notif_text.lower())
+
+        # A CAPTCHA that is still there after several looks pings the user once; a cleared page starts over.
+        captcha = {"text": "Page URL: https://stuck.example/login\nPlease verify you are human (g-recaptcha)"}
+        clear = {"text": "Page URL: https://stuck.example/home\nWelcome back"}
+        calls = [{"id": 1, "method": "initialize"}] + [
+            {"id": i, "method": "tools/call", "params": {"name": "browser_snapshot", "arguments": args}}
+            for i, args in enumerate([captcha, captcha, captcha, captcha, clear, captcha], start=2)
+        ]
+        stuck_res = exchange("--chrome", calls, extra_env={"AGENT_CHALLENGE_STUCK_SECONDS": "0"})
+        texts = {i: "\n".join(c["text"] for c in stuck_res[i]["content"]) for i in range(2, 8)}
+        for i in (2, 3, 5, 7):
+            self.assertIn("reCAPTCHA detected on stuck.example.", texts[i])
+            self.assertNotIn("notified", texts[i])
+        self.assertIn("reCAPTCHA is still on stuck.example after several tries; the user has been notified", texts[4])
+        self.assertNotIn("[agent-control]", texts[6])
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and "stuck.example" not in notify_log.read_text():
+            time.sleep(0.05)
+        time.sleep(0.3)
+        stuck_lines = [line for line in notify_log.read_text().splitlines() if "stuck.example" in line]
+        self.assertEqual(len(stuck_lines), 1)
+        self.assertIn("Agent is stuck", stuck_lines[0])
+        self.assertIn("reCAPTCHA on stuck.example is still there", stuck_lines[0])
 
         # GEMINI.md matches the same autonomous principles
         cfg = settings.load(ROOT / "config.example.toml")
