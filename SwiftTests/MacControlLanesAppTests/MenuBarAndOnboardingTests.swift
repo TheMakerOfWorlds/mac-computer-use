@@ -21,6 +21,14 @@ struct MenuBarAndOnboardingTests {
         #expect(!MenuBarController.shouldRegisterLoginItem(for: .enabled))
         #expect(!MenuBarController.shouldRegisterLoginItem(for: .requiresApproval))
 
+        // Start at Login is on by default once; after that the user's choice stands.
+        #expect(MenuBarController.shouldApplyLoginDefault(alreadyApplied: false, status: .notFound, plistExists: true))
+        #expect(MenuBarController.shouldApplyLoginDefault(alreadyApplied: false, status: .notRegistered, plistExists: true))
+        #expect(!MenuBarController.shouldApplyLoginDefault(alreadyApplied: true, status: .notRegistered, plistExists: true))
+        #expect(!MenuBarController.shouldApplyLoginDefault(alreadyApplied: false, status: .notFound, plistExists: false))
+        #expect(!MenuBarController.shouldApplyLoginDefault(alreadyApplied: false, status: .enabled, plistExists: true))
+        #expect(!MenuBarController.shouldApplyLoginDefault(alreadyApplied: false, status: .requiresApproval, plistExists: true))
+
         let bundleURL = URL(fileURLWithPath: "/Applications/MacControlLanes.app", isDirectory: true)
         #expect(
             MenuBarController.loginPlistURL(bundleURL: bundleURL, bundleID: MCLConstants.defaultBundleID).path

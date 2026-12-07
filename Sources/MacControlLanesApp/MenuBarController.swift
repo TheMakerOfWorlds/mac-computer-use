@@ -70,6 +70,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         _ = action(in: menu, "Quit Mac Control Lanes", #selector(quit), key: "q", symbol: "power")
 
         item.menu = menu
+        applyLoginDefaultOnce()
         cursorObserverID = AgentCursorOverlayManager.shared.observeEnabled { [weak self] _ in
             self?.refreshCursorToggle()
         }
@@ -238,6 +239,24 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Start at Login is on by default: turned on once, the first time this app runs, and never again after that,
+    /// so a user who switches it off keeps it off.
+    static let loginDefaultAppliedKey = "LoginItemDefaultApplied"
+
+    static func shouldApplyLoginDefault(alreadyApplied: Bool, status: SMAppService.Status, plistExists: Bool) -> Bool {
+        !alreadyApplied && isLoginItemAvailable(status: status, plistExists: plistExists) && shouldRegisterLoginItem(for: status)
+    }
+
+    private func applyLoginDefaultOnce(defaults: UserDefaults = .standard) {
+        let applied = defaults.bool(forKey: Self.loginDefaultAppliedKey)
+        let status = login.status
+        guard !applied, Self.isLoginItemAvailable(status: status, plistExists: loginPlistAvailable) else { return }
+        defaults.set(true, forKey: Self.loginDefaultAppliedKey)
+        if Self.shouldApplyLoginDefault(alreadyApplied: applied, status: status, plistExists: loginPlistAvailable) {
+            try? login.register()  // a failure leaves the menu toggle for the user; no alert at launch
+        }
+    }
+
     private func refreshLogin() {
         let status = login.status
         loginItem.state = status == .enabled ? .on : status == .requiresApproval ? .mixed : .off
@@ -330,6 +349,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func toggleLogin() {
         guard !loginPending else { return }
         loginPending = true
+        UserDefaults.standard.set(true, forKey: Self.loginDefaultAppliedKey)
         refreshLogin()
         Task {
             defer { loginPending = false; refreshLogin() }
