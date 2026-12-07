@@ -776,11 +776,10 @@ class LanesTest(unittest.TestCase):
             ]
             with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
                 try:
-                    for msg in calls:
-                        proc.stdin.write(json.dumps(dict(jsonrpc="2.0", **msg)) + "\n")
-                    proc.stdin.flush()
                     out = {}
-                    for _ in calls:
+                    for msg in calls:  # one at a time: the wrapper may answer concurrent calls in any order
+                        proc.stdin.write(json.dumps(dict(jsonrpc="2.0", **msg)) + "\n")
+                        proc.stdin.flush()
                         reply = json.loads(proc.stdout.readline())
                         out[reply["id"]] = reply["result"]
                     return out
