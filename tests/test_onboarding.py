@@ -32,6 +32,28 @@ install_mod = _load("install_mod", "install.py")
 
 
 class OnboardingTest(unittest.TestCase):
+    def test_old_repo_name_maps_to_the_renamed_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text('repo = "TheMakerOfWorlds/mac-control-lanes"\nnative_app_repo = "themakerofworlds/Mac-Control-Lanes"\n')
+            loaded = settings.load(cfg)
+            self.assertEqual(loaded["repo"], "TheMakerOfWorlds/mac-computer-use")
+            self.assertEqual(loaded["native_app_repo"], "TheMakerOfWorlds/mac-computer-use")
+            cfg.write_text('repo = "someone/fork"\n')
+            self.assertEqual(settings.load(cfg)["repo"], "someone/fork")
+            data = Path(tmp) / "data"
+            data.mkdir()
+            cfg.write_text('repo = "TheMakerOfWorlds/mac-control-lanes"\n')
+            env = dict(os.environ, MCL_CONFIG_DIR=tmp, MCL_DATA_DIR=str(data), MCL_UPDATE_LOCKED="1")
+            env.pop("MCL_REPO_URL", None)
+            script = (ROOT / "update.sh").read_text()
+            body = script[script.index("repo_url() {"):script.index("# Re-exec under")]
+            out = subprocess.run(
+                ["/bin/sh", "-c", f'PY="{sys.executable}"; CONFIG_DIR="{tmp}"; DATA_DIR="{data}"\n{body}\nrepo_url'],
+                env=env, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(out, "https://github.com/TheMakerOfWorlds/mac-computer-use.git")
+
     def setUp(self):
         self.sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(self.sandbox.cleanup)
@@ -286,7 +308,7 @@ class OnboardingTest(unittest.TestCase):
         config_path = self.home / "config.toml"
         config_path.write_text(
             'engine = "patchright"\n'
-            'repo = "TheMakerOfWorlds/mac-control-lanes"\n\n'
+            'repo = "TheMakerOfWorlds/mac-computer-use"\n\n'
             '[profiles.primary]\n'
             'directory = "Default"\n'
             'label = "My Custom Main"\n'
@@ -592,7 +614,7 @@ class OnboardingTest(unittest.TestCase):
         config_path = self.home / "config.toml"
         config_path.write_text(
             'engine = "patchright"\n'
-            'repo = "TheMakerOfWorlds/mac-control-lanes"\n\n'
+            'repo = "TheMakerOfWorlds/mac-computer-use"\n\n'
             '[profiles.primary]\n'
             'directory = "Default"\n'
             'label = "My Custom Main"\n'

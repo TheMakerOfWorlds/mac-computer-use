@@ -29,7 +29,13 @@ NATIVE_APP = HOME / "Applications/MacControlLanes.app"
 DESKTOP_ENGINES = ("peekaboo", "native")
 NATIVE_APP_SOURCES = ("auto", "release", "local")
 DEPS = DATA / "deps"
-DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
+DEFAULT_REPO = "TheMakerOfWorlds/mac-computer-use"
+RENAMED_REPOS = {"themakerofworlds/mac-control-lanes": DEFAULT_REPO}  # old name -> new; GitHub also redirects
+
+
+def current_repo(value):
+    """The repo's current name, for a config that still names it by an old one."""
+    return RENAMED_REPOS.get(value.lower(), value) if isinstance(value, str) else value
 LAUNCHD_LABEL = "com.mac-control-lanes.autoupdate"
 LAUNCHD_PLIST = HOME / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 HELPER_APP = DATA / "Lanes Helper.app"
@@ -161,6 +167,9 @@ def load(path=CONFIG, strict=True):
             cfg = tomllib.load(stream)
     except tomllib.TOMLDecodeError as error:
         raise ValueError(f"{path}: {error}") from None
+    for key in ("repo", "native_app_repo"):
+        if key in cfg:
+            cfg[key] = current_repo(cfg[key])
     try:
         return _validate(cfg, strict)
     except ValueError as error:

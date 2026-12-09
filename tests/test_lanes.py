@@ -131,7 +131,7 @@ class LanesTest(unittest.TestCase):
         existing_md = b"# Custom user notes\nKeep me.\n"
         merged_md = client_sync.render_gemini_md(existing_md, cfg)
         self.assertIn(b"Keep me.", merged_md)
-        self.assertIn(b"open a PR to TheMakerOfWorlds/mac-control-lanes", merged_md)
+        self.assertIn(b"open a PR to TheMakerOfWorlds/mac-computer-use", merged_md)
         self.assertEqual(client_sync.render_gemini_md(merged_md, cfg), merged_md)
 
     def test_instruction_files_follow_the_client_folder_and_never_fail(self):
@@ -506,7 +506,7 @@ class LanesTest(unittest.TestCase):
         self.assertIn("Real Google Chrome, profile", result[1]["instructions"])
         self.assertIn("preview browser", result[1]["instructions"])
         self.assertIn("If your provider allows it, solve CAPTCHAs.", result[1]["instructions"])
-        self.assertIn("open a PR to TheMakerOfWorlds/mac-control-lanes", result[1]["instructions"])
+        self.assertIn("open a PR to TheMakerOfWorlds/mac-computer-use", result[1]["instructions"])
         self.assertNotIn("browser_wait_for", result[1]["instructions"])
         self.assertNotIn("do not solve", result[1]["instructions"].lower())
         self.assertIn("chrome_profile_auth_status", [t["name"] for t in result[2]["tools"]])
@@ -871,7 +871,7 @@ class LanesTest(unittest.TestCase):
         self.assertLessEqual(len(peek_inst.splitlines()), 10)
         self.assertIn("Click Allow for trusted apps".lower(), peek_inst.lower())
         self.assertIn("get them yourself before asking", peek_inst)
-        self.assertIn("open a PR to TheMakerOfWorlds/mac-control-lanes", peek_inst)
+        self.assertIn("open a PR to TheMakerOfWorlds/mac-computer-use", peek_inst)
         for forbidden in ("never click", "wait for the user", "do not click"):
             self.assertNotIn(forbidden, peek_inst.lower())
 

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
+DEFAULT_REPO = "TheMakerOfWorlds/mac-computer-use"
 DEFAULT_RELEASE_DIR = Path.home() / ".config/mac-control-lanes/release"
 DEFAULT_NOTARY_ENV = DEFAULT_RELEASE_DIR / "notary.env"
 DEFAULT_METADATA_KEY = DEFAULT_RELEASE_DIR / "update-metadata-key.pem"

@@ -4,10 +4,10 @@ engine = "patchright" # or "playwright"
 # headless = false # removes the invisible chrome-headless lane (fresh private profile per session)
 # desktop_engine = "native" # use the Mac Control Lanes app instead of Peekaboo (falls back to Peekaboo until the app is ready)
 # native_app_source = "auto" # "auto" (signed GitHub Release, falling back to local build), "release", or "local"
-# native_app_repo = "TheMakerOfWorlds/mac-control-lanes" # GitHub repo hosting signed MacControlLanes.app releases
+# native_app_repo = "TheMakerOfWorlds/mac-computer-use" # GitHub repo hosting signed MacControlLanes.app releases
 # native_app_team = "ABCDE12345" # optional 10-character Apple Developer Team ID pin
 # Repository used for auto-updates and bug-to-PR hints.
-repo = "TheMakerOfWorlds/mac-control-lanes"
+repo = "TheMakerOfWorlds/mac-computer-use"
 
 # Chrome profiles to never auto-add or bootstrap (lane IDs or Chrome directories).
 # skip_profiles = ["Profile 7"]

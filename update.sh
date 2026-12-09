@@ -120,7 +120,8 @@ repo_url() {
 import json, pathlib, sys, tomllib
 cfg_path = pathlib.Path(sys.argv[1]) / "config.toml"
 rt_path = pathlib.Path(sys.argv[2]) / "runtime.json"
-repo = "TheMakerOfWorlds/mac-control-lanes"
+repo = "TheMakerOfWorlds/mac-computer-use"
+renamed = {"themakerofworlds/mac-control-lanes": repo}  # old name -> new; GitHub also redirects
 if cfg_path.is_file():
     try:
         repo = tomllib.loads(cfg_path.read_text()).get("repo", repo)
@@ -131,6 +132,8 @@ elif rt_path.is_file():
         repo = json.loads(rt_path.read_text()).get("repo", repo)
     except Exception:
         pass
+if isinstance(repo, str):
+    repo = renamed.get(repo.lower(), repo)
 if "://" in repo or repo.startswith("/") or repo.startswith("git@"):
     print(repo)
 else:

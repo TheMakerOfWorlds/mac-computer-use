@@ -58,7 +58,7 @@ End users who enable `desktop_engine = "native"` install and auto-update `~/Appl
    ```sh
    ./scripts/v2/publish-release.py --publish --version 2.1.0
    ```
-   Pass `--repo OWNER/NAME` to publish to a different GitHub repository (defaults to `TheMakerOfWorlds/mac-control-lanes`).
+   Pass `--repo OWNER/NAME` to publish to a different GitHub repository (defaults to `TheMakerOfWorlds/mac-computer-use`).
 
    What `--publish` does:
    - Computes `BUILD_NUMBER = max(packaging/BUILD_NUMBER, latest published release.json build) + 1` and passes `VERSION` and `BUILD_NUMBER` via environment variables (no commit required).

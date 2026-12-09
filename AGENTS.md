@@ -1,4 +1,4 @@
-# Agent Setup Runbook — Mac Control Lanes
+# Agent Setup Runbook — Mac Computer Use
 
 When a user pastes this repo URL and asks you to set it up, execute steps 1–6 in order. Keep messages short, batch questions, and never print or commit pairing tokens, keys, or credentials.
 
@@ -7,8 +7,8 @@ When a user pastes this repo URL and asks you to set it up, execute steps 1–6 
 If not already inside a checkout of this repo, clone it:
 
 ```sh
-git clone https://github.com/TheMakerOfWorlds/mac-control-lanes.git ~/mac-control-lanes
-cd ~/mac-control-lanes
+git clone https://github.com/TheMakerOfWorlds/mac-computer-use.git ~/mac-computer-use
+cd ~/mac-computer-use
 ```
 
 Check prerequisites in one shell command:
@@ -100,4 +100,4 @@ Reply with a concise **5-line summary**:
 2. Reminder to restart MCP clients (Claude Code, Codex, Gemini CLI, Antigravity, Claude Desktop) to load the registered servers.
 3. Auto-update behavior: `com.mac-control-lanes.autoupdate` checks `origin/main` every 6 hours and at login, runs tests in staging, swaps `current`, verifies with `doctor.sh`, and rolls back on failure (manual update: `~/.local/share/mac-control-lanes/current/update.sh`).
 4. Health check command: `~/.local/share/mac-control-lanes/current/doctor.sh`.
-5. Bugs and PRs: report issues or open a PR against `TheMakerOfWorlds/mac-control-lanes` (see `CONTRIBUTING.md`).
+5. Bugs and PRs: report issues or open a PR against `TheMakerOfWorlds/mac-computer-use` (see `CONTRIBUTING.md`).

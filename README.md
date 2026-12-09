@@ -1,8 +1,10 @@
 Agents: follow [AGENTS.md](AGENTS.md)
 
-<img src="assets/lanes-helper-icon.png" alt="Mac Control Lanes" width="128" height="128">
+<img src="assets/lanes-helper-icon.png" alt="Mac Computer Use" width="128" height="128">
 
-# Mac Control Lanes
+# Mac Computer Use
+
+Formerly *Mac Control Lanes*; the app is still `MacControlLanes.app` and the old GitHub address redirects here.
 
 Give multiple MCP clients named access to your Mac desktop and to individual, signed-in Google Chrome profiles. A *lane* is one target with coordinated locking. Claude Code, Codex, Gemini CLI, Antigravity and Claude Desktop can all use the same launchers. A second Mac over SSH is optional.
 
@@ -31,7 +33,7 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 - **2FA/SMS:** fetch codes yourself via `~/plugins/imessage-agent` (if present), Messages via `peekaboo`, or email tools, enter them, and close what you opened; if none arrives, note it and keep going.
 - **TCC prompts:** click Allow for trusted apps (lean toward allowing); if an app looks unknown or suspicious, leave the prompt, note it for the user, and keep working.
 - **Cleanup:** close tabs, windows, and apps you opened only for the task (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which.
-- **Bugs:** if you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to `TheMakerOfWorlds/mac-control-lanes` for review; only do so if they agree.
+- **Bugs:** if you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to `TheMakerOfWorlds/mac-computer-use` for review; only do so if they agree.
 
 ## Optional: Chrome CDP and colored Tab Groups
 

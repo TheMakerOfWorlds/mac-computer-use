@@ -59,7 +59,7 @@ except Exception:
 PROFILE_AUTH_TOOL_NAME = "chrome_profile_auth_status"
 WAIT_FOR_USER_TOOL_NAME = "wait_for_user"
 PROFILE_AUTH_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chrome-profile-auth.py")
-DEFAULT_REPO = "TheMakerOfWorlds/mac-control-lanes"
+DEFAULT_REPO = "TheMakerOfWorlds/mac-computer-use"
 CACHE_VERSION = 2
 DEFAULT_PEEKABOO_IDLE_TIMEOUT = 600.0
 DEFAULT_LOCK_WAIT_TIMEOUT = 30.0

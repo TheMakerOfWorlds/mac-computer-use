@@ -24,7 +24,7 @@ If you also use custom client config paths (for example a shared provider hub), 
 ## 2. Clone the repository
 
 ```sh
-gh repo clone TheMakerOfWorlds/mac-control-lanes "$HOME/mac-control-lanes"
+gh repo clone TheMakerOfWorlds/mac-computer-use "$HOME/mac-control-lanes"
 cd "$HOME/mac-control-lanes"
 ```
 
@@ -42,7 +42,7 @@ Edit `~/.config/mac-control-lanes/config.toml` to map each Chrome profile on **t
 
 ```toml
 engine = "patchright"
-repo = "TheMakerOfWorlds/mac-control-lanes"
+repo = "TheMakerOfWorlds/mac-computer-use"
 
 [profiles.work]
 directory = "Profile 10"
