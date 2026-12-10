@@ -181,11 +181,11 @@ def chrome_instructions():
     return (
         f"Real Google Chrome, profile {identity} on this Mac, with its logins, cookies, extensions and history.{hint} Call `{PROFILE_AUTH_TOOL_NAME}` if unsure which profile (read-only).\n"
         f"{PREFER_LANES_LINE}\n"
-        "Defaults: own background window behind the user's, per-session tab group, inactive new tabs; other agents may share this profile in separate windows—use your own tabs.\n"
+        "Defaults: own background window behind the user's with inactive new tabs; other agents may share this profile in separate windows—use your own tabs.\n"
         "Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "If your provider allows it, solve CAPTCHAs.\n"
         f"{CODES_SHORT_LINE}\n"
-        "User's tab: ask them to drag it into your tab group (preserved by `browser_close`) or use `peekaboo` on Chrome's AX tree.\n"
+        "User's tab (one you did not open): use `peekaboo` on Chrome's AX tree.\n"
         "Cleanup: close tabs/windows you opened (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h/200MB is pruned.\n"
         f"{bug_to_pr_line()}"
     )

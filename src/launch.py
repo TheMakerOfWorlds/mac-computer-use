@@ -242,7 +242,7 @@ def run(kind, args):
         else:
             core = modules / "playwright-core/lib"
             entry = modules / "@playwright/mcp/cli.js"
-            extra = ["--background"]
+            extra = ["--background", "--no-tab-group"]  # saved groups would pile up in the profile
         env["AGENT_CHROME_CORE_LIB"] = str(core)
         node = json.loads((DATA / "runtime.json").read_text())["node"]
         env["AGENT_CHROME_NODE"] = node

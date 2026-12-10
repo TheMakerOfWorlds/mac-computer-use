@@ -59,6 +59,39 @@ def patch_response(path):
     return changed
 
 
+def patch_connect_link(source, bundle):
+    """Point the connect link at the agent's settings: background window, no tab group."""
+    token_query = """        if (this._token)
+          url3.searchParams.set("token", this._token);
+        const href = url3.toString();"""
+    legacy_token_replacement = """        if (this._background)
+          url3.searchParams.set("background", "true");
+        if (this._background)
+          url3.searchParams.set("tabGroup", "false");
+        if (this._token)
+          url3.searchParams.set("token", this._token);
+        const href = url3.toString();"""
+    grouped_token_replacement = """        if (this._background)
+          url3.searchParams.set("background", "true");
+        if (this._token)
+          url3.searchParams.set("token", this._token);
+        const href = url3.toString();"""
+    # No tab group: Chrome saves a group whose window closes with it (an agent window closes with its
+    # last tab), and extensions cannot delete saved groups, so they pile up in the user's profiles.
+    token_replacement = """        if (this._background)
+          url3.searchParams.set("background", "true");
+        url3.searchParams.set("tabGroup", "false");
+        if (this._token)
+          url3.searchParams.set("token", this._token);
+        const href = url3.toString();"""
+    if token_replacement in source:
+        return source
+    for earlier in (legacy_token_replacement, grouped_token_replacement, token_query):  # most specific first
+        if source.count(earlier) == 1:
+            return source.replace(earlier, token_replacement, 1)
+    raise RuntimeError(f"unexpected Patchright URL layout in {bundle}")
+
+
 def patch_bundle(path):
     bundle = pathlib.Path(path)
     source = bundle.read_text()
@@ -75,30 +108,10 @@ def patch_bundle(path):
         source = source.replace(constructor, replacement, 1)
         changed = True
 
-    token_query = """        if (this._token)
-          url3.searchParams.set("token", this._token);
-        const href = url3.toString();"""
-    legacy_token_replacement = """        if (this._background)
-          url3.searchParams.set("background", "true");
-        if (this._background)
-          url3.searchParams.set("tabGroup", "false");
-        if (this._token)
-          url3.searchParams.set("token", this._token);
-        const href = url3.toString();"""
-    token_replacement = """        if (this._background)
-          url3.searchParams.set("background", "true");
-        if (this._token)
-          url3.searchParams.set("token", this._token);
-        const href = url3.toString();"""
-    if token_replacement not in source:
-        if source.count(legacy_token_replacement) == 1:
-            source = source.replace(legacy_token_replacement, token_replacement, 1)
-            changed = True
-        elif source.count(token_query) == 1:
-            source = source.replace(token_query, token_replacement, 1)
-            changed = True
-        else:
-            raise RuntimeError(f"unexpected Patchright URL layout in {bundle}")
+    patched = patch_connect_link(source, bundle)
+    if patched != source:
+        source = patched
+        changed = True
 
     open_arg = """        if (import_os27.default.platform() === "linux" && channel === "chromium")
           args.push("--no-sandbox");

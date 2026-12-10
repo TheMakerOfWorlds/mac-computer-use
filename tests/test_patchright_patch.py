@@ -102,6 +102,26 @@ class DetachedPageResponsePatchTest(unittest.TestCase):
         self.assertIn("DETACHED_PAGE_MESSAGE", text)
         self.assertIn('process.env.PWTEST_EXTENSION_NEW_WINDOW !== "false"', text)
         self.assertNotIn('args.push("--new-window", "--open-in-background")', text)
+        # Sessions never ask the extension for a tab group (Chrome would save it when the window closes).
+        self.assertEqual(text.count('url3.searchParams.set("tabGroup", "false");'), 1)
+
+    def test_connect_link_turns_off_tab_groups_from_every_earlier_layout(self):
+        stock = '''        if (this._token)
+          url3.searchParams.set("token", this._token);
+        const href = url3.toString();'''
+        grouped = '''        if (this._background)
+          url3.searchParams.set("background", "true");
+''' + stock
+        legacy = '''        if (this._background)
+          url3.searchParams.set("background", "true");
+        if (this._background)
+          url3.searchParams.set("tabGroup", "false");
+''' + stock
+        for layout in (stock, grouped, legacy):
+            source = self.patcher.patch_connect_link(layout, "excerpt")
+            self.assertEqual(source.count('url3.searchParams.set("tabGroup", "false");'), 1)
+            self.assertNotIn('if (this._background)\n          url3.searchParams.set("tabGroup"', source)
+            self.assertEqual(self.patcher.patch_connect_link(source, "excerpt"), source)
 
 
 if __name__ == "__main__":
