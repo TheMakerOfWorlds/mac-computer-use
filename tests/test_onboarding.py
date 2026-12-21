@@ -174,6 +174,8 @@ class OnboardingTest(unittest.TestCase):
         instructions = self.guidance.read_text()
         self.assertIn("`lab-chrome-headless-ci`: Headless Chrome worker", instructions)
         self.assertIn("own background window behind the user's", instructions)
+        self.assertIn("Chrome chooses tab placement", instructions)
+        self.assertIn("browser_action_status", instructions)
         self.assertIn("rather than a client's built-in, in-app or preview browser", instructions)
         self.assertNotIn("`peekaboo-lab`", instructions)
 

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -824,6 +825,37 @@ const assert = require('assert/strict');
         self.assertIsNone(data["rExt"])
         self.assertIn("DevToolsActivePort", data["cdpErr"])
 
+    def test_group_update_before_group_promise_keeps_opener(self):
+        self._run_node(NODE_TEST + """
+const messages = [];
+const parent = { id: 1, windowId: 2, groupId: -1, url: 'http://127.0.0.1:8080/session-init/#mcl=' + 'a'.repeat(24) };
+const popup = { id: 3, openerTabId: parent.id, windowId: 2, groupId: -1, url: 'https://popup.example.test/' };
+const event = () => ({ addListener(fn) { this.emit = fn; } });
+const port = { onMessage: event(), onDisconnect: event(), postMessage(msg) { messages.push(msg); } };
+globalThis.chrome = {
+  runtime: { connectNative: () => port },
+  tabs: {
+    onUpdated: event(), onCreated: event(), onRemoved: event(),
+    query: async () => [parent, popup],
+    group: async ({ tabIds: [id] }) => {
+      const tab = id === parent.id ? parent : popup;
+      tab.groupId = 42;
+      chrome.tabs.onUpdated.emit(id, { groupId: 42 }, tab);
+      return 42;
+    },
+  },
+  tabGroups: { onRemoved: event(), get: async () => ({}), update: async () => {} },
+};
+require('./extension/tab-groups/background.js');
+port.onMessage.emit({ type: 'groupByNonce', sessionId: 'fixture', nonce: 'a'.repeat(24) });
+port.onMessage.emit({ type: 'groupByUrl', sessionId: 'fixture', url: popup.url });
+setImmediate(() => {
+  assert.deepEqual(messages.filter(m => m.type === 'grouped').map(m => m.tabId), [1, 3]);
+  assert.ok(!messages.some(m => m.type === 'userTabJoined'));
+  console.log('{}');
+});
+""")
+
     def test_real_headless_tab_group_extension_and_native_host(self):
         chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         if not os.path.isfile(chrome):
@@ -841,6 +873,8 @@ const assert = require('assert/strict');
         child = subprocess.Popen([
             chrome, f"--user-data-dir={profile}", "--headless=new", "--remote-debugging-port=0",
             "--enable-unsafe-extension-debugging", "--no-first-run", "--no-default-browser-check",
+            "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
+            "--disable-background-timer-throttling", "--disable-gpu",
             "--disable-background-networking", "--use-mock-keychain", "about:blank",
         ], env={**os.environ, "AGENT_CHROME_CORE_LIB": str(self.core_lib), "AGENT_CDP_BROKER_STATE": str(state)},
            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -873,30 +907,47 @@ const { CDPBroker } = require('./src/cdp-broker.cjs');
     await broker.start();
     const extension = await admin.rpc('Extensions.loadUnpacked', { path: EXT });
     assert.equal(extension.id, EXT_ID);
+    await until(() => broker.tabGroupClients.size === 1);
+    const acknowledgments = [];
+    const [companion] = broker.tabGroupClients;
+    companion.on('message', raw => {
+      const message = JSON.parse(raw);
+      if (message.type === 'grouped') acknowledgments.push(message);
+    });
     const worker = await until(async () => (await admin.rpc('Target.getTargets')).targetInfos.find(
       info => info.type === 'service_worker' && info.url === `chrome-extension://${EXT_ID}/background.js`));
     const workerSession = await attach(worker.targetId);
     await admin.rpc('Runtime.enable', {}, workerSession);
     assert.deepEqual(await evaluate(workerSession, 'chrome.runtime.getManifest().permissions'), ['tabs', 'tabGroups', 'nativeMessaging']);
-    await until(() => broker.tabGroupClients.size === 1);
     const handle = await broker.createSession({ clientName: 'Real lane' });
     const { rpc, events } = await connectClient(handle.wsUrl);
     await rpc('Target.setAutoAttach', { autoAttach: true });
+    await until(() => acknowledgments.some(message => message.sessionId === handle.sessionId && message.nonce));
     const group = await until(() => evaluate(workerSession, `chrome.tabGroups.query({ title: 'Real lane' }).then(groups => groups[0])`));
     assert.equal(group.color, 'blue');
     const popupUrl = `http://127.0.0.1:${broker.port}/session-init/?fixture=popup`;
     const parent = events.find(event => event.params?.targetInfo?.targetId === handle.targetId).params.sessionId;
     await rpc('Runtime.evaluate', { expression: `!!window.open(${JSON.stringify(popupUrl)})`, userGesture: true, returnByValue: true }, parent);
     const popup = await until(() => evaluate(workerSession,
-      `chrome.tabs.query({groupId: ${group.id}}).then(tabs => tabs.find(tab => tab.url === ${JSON.stringify(popupUrl)}))`));
+      `chrome.tabs.query({groupId: ${group.id}}).then(tabs => tabs.find(tab => tab.status === 'complete' && tab.url === ${JSON.stringify(popupUrl)}))`));
+    // Chrome can group the popup natively before groupByUrl observes its URL.
+    // Confirm ownership and actual group membership, then test an explicit regroup.
+    const session = broker.sessions.get(handle.sessionId);
+    const popupTarget = await until(async () => (await admin.rpc('Target.getTargets')).targetInfos.find(
+      info => info.url === popupUrl && info.openerId === handle.targetId));
+    await until(() => session.ownedTargets.has(popupTarget.targetId) && !session.pendingPopupGroups.has(popupTarget.targetId));
+    assert.ok(!session.userSharedTargets.has(popupTarget.targetId));
     await evaluate(workerSession, `chrome.tabs.ungroup(${popup.id})`);
-    broker.sendGroupCommand(broker.sessions.get(handle.sessionId), { type: 'groupByUrl', url: popupUrl });
+    await until(async () => (await evaluate(workerSession, `chrome.tabs.get(${popup.id})`)).groupId === -1);
+    acknowledgments.length = 0;
+    broker.sendGroupCommand(session, { type: 'groupByUrl', url: popupUrl });
+    await until(() => acknowledgments.some(message => message.sessionId === session.id &&
+      message.tabId === popup.id && message.groupId === group.id));
     await until(async () => (await evaluate(workerSession, `chrome.tabs.get(${popup.id})`)).groupId === group.id);
     const userUrl = `http://127.0.0.1:${broker.port}/session-init/?fixture=shared`;
     const userTab = await evaluate(workerSession, `chrome.tabs.create({ active: false, url: ${JSON.stringify(userUrl)} })`);
     const target = await until(async () => (await admin.rpc('Target.getTargets')).targetInfos.find(info => info.url === userUrl));
     await evaluate(workerSession, `chrome.tabs.group({ groupId: ${group.id}, tabIds: [${userTab.id}] })`);
-    const session = broker.sessions.get(handle.sessionId);
     await until(() => session.userSharedTargets.has(target.targetId));
     const response = await fetch(`http://127.0.0.1:${broker.port}/sessions/${session.id}/close`, {
       method: 'POST', headers: { Authorization: `Bearer ${broker.controlToken}` },
@@ -968,6 +1019,8 @@ const { CDPBroker } = require('./src/cdp-broker.cjs');
                     b"<!doctype html><html><head><title>Login</title></head><body>"
                     b"<script>window.addEventListener('message',e=>{if(e.data==='pm-iframe-loaded')document.documentElement.dataset.pmLoaded='true';});</script>"
                     b"<input id='email' type='email' autofocus><input id='pw' type='password'>"
+                    b"<button onclick=\"this.textContent='Saved once'\">Save demo</button>"
+                    b"<iframe srcdoc='<p>Ordinary frame</p>'></iframe>"
                     b"</body></html>"
                 )
             def log_message(self, *args):
@@ -992,6 +1045,10 @@ const { CDPBroker } = require('./src/cdp-broker.cjs');
                 "--no-default-browser-check",
                 "--enable-unsafe-extension-debugging",
                 "--headless=new",
+                "--disable-gpu",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-background-timer-throttling",
                 "about:blank",
             ],
             stdout=subprocess.DEVNULL,
@@ -1143,6 +1200,20 @@ setTimeout(() => process.exit(1), 5000);
         self.assertIn('"loaded": true', ev_text, ev_text)
         self.assertIn("chrome-extension://", ev_text)
         self.assertIn("completion_list.html", ev_text)
+
+        # Snapshots should still include ordinary frames. Waiting for the private
+        # extension frame would stall each snapshot and time out text confirmation.
+        snapshot = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                        "params": {"name": "browser_snapshot", "arguments": {}}})
+        text = "\n".join(c.get("text", "") for c in snapshot["result"]["content"])
+        self.assertIn("Ordinary frame", text)
+        self.assertNotIn("Saved Passwords Dropdown", text)
+        button = re.search(r'button "Save demo".*?\[ref=([^\]]+)\]', text)
+        self.assertIsNotNone(button, text)
+        click = rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+            "name": "browser_click", "arguments": {"target": button[1], "expectText": "Saved once"},
+        }})
+        self.assertEqual(click["result"]["_meta"]["mac-control-lanes/action"]["state"], "text_observed", click)
 
         closed = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser_close", "arguments": {}}})
         closed_text = "\n".join(c.get("text", "") for c in closed["result"]["content"])

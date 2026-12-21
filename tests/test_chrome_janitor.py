@@ -165,6 +165,71 @@ class FakeSocket extends EventEmitter {{
         self.assertEqual(data["attachedAfter"], [42])
 
 
+    def test_extension_v2_detach_rejection_and_popup_provenance(self):
+        data = self._run_node(f"""
+const {{ EventEmitter }} = require('events');
+const {{ ExtensionSession }} = require({json.dumps(str(JANITOR))});
+""" + """
+const socket = new EventEmitter();
+const removed = [];
+let attempts = 0;
+const emit = msg => socket.emit('message', JSON.stringify(msg));
+socket.readyState = 1;
+socket.close = () => { socket.readyState = 3; socket.emit('close'); };
+socket.send = data => {
+  const { id, method, params } = JSON.parse(data);
+  if (method === 'chrome.debugger.detach') {
+    attempts++;
+    emit({id, error: 'Unknown method: chrome.debugger.detach'});
+  } else if (method === 'chrome.tabs.remove') {
+    removed.push(params[0]);
+    if (params[0] === 16)
+      return emit({id,error:'tab not owned by this client'});
+    emit({method:'chrome.debugger.onDetach', params:[{tabId:params[0]},'target_closed']});
+    emit({id,result:{}});
+  }
+};
+const session = new ExtensionSession(socket);
+function announce(tabId, openerId) {
+  emit({method:'chrome.tabs.onCreated',params:[{id:tabId,url:'about:blank'}]});
+  socket.send(JSON.stringify({id:tabId, method:'chrome.debugger.attach', params:[{tabId}]}));
+  emit({id:tabId,result:{}});
+  socket.send(JSON.stringify({id:tabId+100,method:'chrome.debugger.sendCommand',params:[{tabId},'Target.getTargetInfo']}));
+  emit({id:tabId+100,result:{targetInfo:{targetId:'target'+tabId,type:'page',openerId}}});
+}
+(async () => {
+  announce(10);
+  socket.send(JSON.stringify({id:1,method:'chrome.debugger.sendCommand',params:[{tabId:10},'Page.navigate',{url:'https://example.test'}]}));
+  emit({id:1,result:{}});
+  const detached = await session.detachAllIdle();
+  socket.send(JSON.stringify({id:19,method:'chrome.debugger.detach',params:[{tabId:10}]}));
+  const attached = [...session.attachedTabs];
+  const idle = session.idleDetachMs;
+  emit({method:'chrome.tabs.onCreated',params:[{id:15,url:'https://shared.test'}]});
+  emit({method:'extension.initialized'});
+  announce(11, 'target10');
+  announce(12, 'unknown');
+  announce(13);
+  announce(14, 'target10');
+  announce(15, 'target10');
+  announce(16, 'target10');
+  emit({method:'chrome.tabs.onCreated',params:[{id:17,openerTabId:99}]});
+  announce(17, 'target10');
+  socket.send(JSON.stringify({id:20,method:'chrome.tabs.remove',params:[14]}));
+  const pending = [...session.idleDetached.keys()];
+  const close = await session.closeTabs();
+  console.log(JSON.stringify({detached, attached, idle, attempts, pending, removed, close}));
+})();
+""")
+        self.assertEqual(data["detached"], 0)
+        self.assertEqual(data["attached"], [10])
+        self.assertEqual((data["idle"], data["attempts"]), (0, 2))
+        self.assertEqual(data["pending"], [])
+        self.assertEqual(data["removed"], [14, 10, 11, 16])
+        self.assertEqual(data["close"]["attempted"], [10, 11, 16])
+        self.assertEqual(data["close"]["closedIds"], [10, 11])
+        self.assertEqual(data["close"]["releasedIds"], [16])
+
     def test_forced_detach_reconnects_on_next_call_without_duplicates(self):
         script = f"""
 const {{ EventEmitter }} = require('events');

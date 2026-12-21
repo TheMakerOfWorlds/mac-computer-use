@@ -289,6 +289,22 @@ public struct MCPToolDefinition: Sendable, Codable, Equatable {
         self.description = description
         self.inputSchema = inputSchema
     }
+
+    private enum CodingKeys: String, CodingKey { case name, description, inputSchema }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        name = try fields.decode(String.self, forKey: .name)
+        description = try fields.decodeIfPresent(String.self, forKey: .description) ?? ""
+        inputSchema = try fields.decode(JSONValue.self, forKey: .inputSchema)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(name, forKey: .name)
+        if !description.isEmpty { try fields.encode(description, forKey: .description) }
+        try fields.encode(inputSchema, forKey: .inputSchema)
+    }
 }
 
 public enum MCPContentBlock: Sendable, Codable, Equatable {

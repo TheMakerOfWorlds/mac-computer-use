@@ -81,7 +81,7 @@ import MCLProtocol
         }
         let result = try await service.observer.observeWindow(windowHandle: window, surface: args["surface"]?.stringValue ?? "window",
             sinceReceipt: args["since"]?.stringValue, find: find, includeImage: image != nil, crop: crop,
-            maxEdge: image?["maxEdge"]?.intValue, context: context) { evidence in
+            maxEdge: image?["maxEdge"]?.intValue, ocr: image?["ocr"] == .bool(true), context: context) { evidence in
                 try service.driver.register(evidence, context: context)
             }
         guard let metadata = result.structuredContent?.objectValue else { return result }

@@ -30,7 +30,6 @@ import json
 import os
 import re
 import shlex
-import subprocess
 import sys
 import threading
 import time
@@ -263,6 +262,7 @@ client_init_params = None
 client_initialized = False
 served_signature = None    # tool names the client was given while not online
 pending = {}               # client request id -> (method, tool name), forwarded to the remote
+queued_calls = {}
 shutting_down = False
 cache = load_cache()
 next_id = 0
@@ -271,6 +271,8 @@ next_id = 0
 class Connection:
     def __init__(self):
         global next_id
+        import subprocess  # Cached sessions can start without loading the SSH launcher.
+
         next_id += 1
         self.init_id = f"ssh-mcp-client-init-{next_id}"
         self.tools_id = f"ssh-mcp-client-tools-{next_id}"
@@ -370,7 +372,10 @@ class Connection:
                     if message.get("method") == "notifications/tools/list_changed":
                         self.tools_result = None   # the client's next tools/list is forwarded
                     elif "method" not in message and valid_id:
-                        method = (pending.pop(message_id, None) or (None, None))[0]
+                        entry = pending.pop(message_id, None)
+                        if entry is None:
+                            continue
+                        method = entry[0]
                         if method == "tools/list" and isinstance(message.get("result"), dict):
                             self.tools_result = message["result"]
                             save_cache(tools=message["result"])
@@ -463,12 +468,16 @@ def offline_text(tool_name=None):
     )
 
 
-def offline_reply(message_id, method, tool_name=None):
+def offline_reply(message_id, method, tool_name=None, *, uncertain=False):
     if method == "tools/call":
+        text = offline_text(tool_name)
+        if uncertain:
+            text = (f"Lost contact with {label} during `{tool_name}`. Outcome unknown: the action may have "
+                    "taken effect. Inspect the target before repeating it. Do not automatically retry.")
         return {
             "jsonrpc": "2.0",
             "id": message_id,
-            "result": {"content": [{"type": "text", "text": offline_text(tool_name)}], "isError": True},
+            "result": {"content": [{"type": "text", "text": text}], "isError": True},
         }
     return {"jsonrpc": "2.0", "id": message_id, "error": {"code": -32000, "message": offline_text()}}
 
@@ -495,7 +504,7 @@ def on_remote_lost(connection):
                 result = cached_tools()
             to_client({"jsonrpc": "2.0", "id": message_id, "result": result})
         else:
-            to_client(offline_reply(message_id, method, tool_name))
+            to_client(offline_reply(message_id, method, tool_name, uncertain=True))
 
 
 def start_connect():
@@ -554,6 +563,9 @@ def handle_initialize(message):
         client_init_params = message.get("params") or {}
         req_proto = client_init_params.get("protocolVersion") if isinstance(client_init_params.get("protocolVersion"), str) else None
         cached_init, _ = cached_entry_for_protocol(cache, req_proto)
+        if cached_init is not None:
+            # Send the handshake before any work to launch a background refresh.
+            to_client({"jsonrpc": "2.0", "id": message["id"], "result": with_note(cached_init)})
         have_real_cache = cached_init is not None and not (cache or {}).get("seed")
         if not have_real_cache:
             start_connect()   # seed, protocol mismatch, or no cache: connect/refresh
@@ -563,16 +575,12 @@ def handle_initialize(message):
             start_connect()
             if conn is not None:
                 conn.refresh_only = True
-    live = None
-    if cached_init is None:
-        wait_online(INIT_WAIT, retry=False)
-        with lock:
-            live = conn.init_result if conn else None
-    if live is not None:
-        result = live
-    elif cached_init is not None:
-        result = cached_init
-    else:
+    if cached_init is not None:
+        return
+    wait_online(INIT_WAIT, retry=False)
+    with lock:
+        result = conn.init_result if conn else None
+    if result is None:
         result = {
             "protocolVersion": req_proto or "2025-06-18",
             "capabilities": {"tools": {"listChanged": True}},
@@ -647,11 +655,17 @@ def handle_tools_list(message, line):
 
 def handle_call(message, line):
     tool_name = (message.get("params") or {}).get("name")
-    if wait_online(CONNECT_WAIT + 2):   # just past the watchdog, so its reason is the one reported
-        with lock:
-            if state == "online" and conn is not None and forward(message, line):
+    message_id = message["id"]
+    online = wait_online(CONNECT_WAIT + 2)
+    with lock:
+        if queued_calls.get(message_id) is not message:
+            return
+        del queued_calls[message_id]
+        attempted = online and state == "online" and conn is not None
+        if attempted:
+            if forward(message, line):
                 return
-    to_client(offline_reply(message.get("id"), "tools/call", tool_name))
+    to_client(offline_reply(message_id, "tools/call", tool_name, uncertain=attempted))
 
 
 EMPTY_LISTS = {
@@ -678,9 +692,23 @@ try:
         elif method == "tools/list" and "id" in message:
             handle_tools_list(message, line)
         elif method == "tools/call" and message_id is not None:
+            with lock:
+                if message_id in queued_calls or message_id in pending:
+                    to_client(jsonrpc_error(message_id, -32600, "Duplicate active tool request ID"))
+                    continue
+                queued_calls[message_id] = message
             threading.Thread(target=handle_call, args=(message, line), daemon=True).start()
         else:
             with lock:
+                if method == "notifications/cancelled":
+                    params = message.get("params")
+                    cancel_id = params.get("requestId") if isinstance(params, dict) else None
+                    if not isinstance(cancel_id, (str, int)) or isinstance(cancel_id, bool):
+                        continue
+                    if queued_calls.pop(cancel_id, None) is not None:
+                        continue
+                    if pending.pop(cancel_id, None) is None:
+                        continue
                 online = state == "online" and conn is not None
                 if online and (method is None or message_id is None):
                     conn.send(line)          # notifications and replies to server requests

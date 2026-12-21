@@ -308,6 +308,26 @@ end run`;
     source, response_changed = patch_response_source(source, bundle)
     changed = changed or response_changed
 
+    # Keep the iframe node in the snapshot, but never wait for the contents of
+    # a browser-owned frame. The relay deliberately withholds these sessions.
+    push_ref = r'\n          snapshot.iframeRefs.push(childAriaNode.ref);'
+    iframe_orig = 'if (childAriaNode.role === "iframe")' + push_ref
+    iframe_new = ('if (childAriaNode.role === "iframe" && '
+                  '!/^(?:chrome-extension|chrome|devtools):/i.test(element.src || ""))' + push_ref)
+
+    # WebMCP discovery also runs on each snapshot. A child with no committed
+    # URL has no document to query. Leave its slot empty to preserve frame
+    # indexes, then include it normally on the next snapshot after it commits.
+    lookup = 'frame.webmcp.tools({ timeout: kListTimeout }).catch(() => [])'
+    tools_orig = f'frames.map((frame) => {lookup})'
+    tools_new = f'frames.map((frame) => frame.parentFrame() && !frame.url() ? [] : {lookup})'
+    for original, patched in ((iframe_orig, iframe_new), (tools_orig, tools_new)):
+        if patched not in source:
+            if source.count(original) != 1:
+                raise RuntimeError(f"unexpected Patchright snapshot iframe layout in {bundle}")
+            source = source.replace(original, patched, 1)
+            changed = True
+
     # Allow chrome-tab-janitor.cjs to supply a native CDP broker browser
     # (immune to chrome.debugger cross-extension detaches) before falling back
     # to the Playwright Extension relay.

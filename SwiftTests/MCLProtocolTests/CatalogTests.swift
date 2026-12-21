@@ -1,4 +1,5 @@
 import Foundation
+import Foundation
 import MCLContracts
 import MCLProtocol
 import Testing
@@ -37,6 +38,29 @@ import Testing
         Self.reject("verify_state", ["window": .string("w"), "expect": .object([:])])
         Self.reject("verify_state", ["window": .string("w"), "expect": .object(["elements": .array([.object(["match": .object(["role": .string("AXButton")])])])])])
         #expect(throws: MCLError.self) { try SchemaValidator.validate(name: "status", arguments: [:], lane: .chrome) }
+    }
+
+    @Test func compactCatalogRoundTripsOptionalDescriptions() throws {
+        let tools = CompactCatalog.unifiedTools()
+        let data = try JSONEncoder().encode(tools)
+        #expect(try JSONDecoder().decode([MCPToolDefinition].self, from: data) == tools)
+        let entries = try JSONDecoder().decode([JSONValue].self, from: data)
+        for (tool, entry) in zip(tools, entries) {
+            #expect(entry["description"] == (tool.description.isEmpty ? nil : .string(tool.description)))
+        }
+    }
+
+    @Test func observeOCRIsAnOptionalImageBoolean() throws {
+        let window = JSONValue.string("w")
+        for value in [true, false] {
+            try SchemaValidator.validate(name: "observe", arguments: ["window": window, "image": .object([
+                "ocr": .bool(value), "crop": .array([.int(1), .int(2), .int(120), .int(60)]), "maxEdge": .int(240)
+            ])], lane: .desktop)
+        }
+        Self.reject("observe", ["window": window, "ocr": .bool(true)])
+        for value: JSONValue in [.string("true"), .int(1), .object([:]), .null] {
+            Self.reject("observe", ["window": window, "image": .object(["ocr": value])])
+        }
     }
 
     @Test func unknownArgumentsAreRejectedBySchema() {

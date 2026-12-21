@@ -1,4 +1,5 @@
 import ApplicationServices
+import CoreText
 import Foundation
 import MCLContracts
 import MCLRouting
@@ -9,6 +10,63 @@ import Testing
 @testable import MCLDesktopObserve
 
 @Suite("Integrated broker flows") struct MacControlLanesAppTestsIntegration {
+    @MainActor @Test func observeOCRUsesOnlyReturnedPixelsAndExistingImageCoordinates() async throws {
+        let bitmap = try #require(CGContext(data: nil, width: 800, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        bitmap.setFillColor(gray: 1, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 800, height: 400))
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 56, nil)
+        for (text, y) in [("EXPORT", 240), ("OUTSIDE", 10)] {
+            let label = NSAttributedString(string: text, attributes: [.init(kCTFontAttributeName as String): font])
+            bitmap.textPosition = CGPoint(x: 200, y: y)
+            CTLineDraw(CTLineCreateWithAttributedString(label), bitmap)
+        }
+        let frame = try #require(bitmap.makeImage())
+        let fixture = DesktopFixtureState(), driver = DesktopFixtureDriver(fixture)
+        let context = SessionContext(clientID: "ocr", laneID: "desktop", laneKind: .desktop)
+        let access = Mutex(PermissionGrant.granted)
+        let sessions = IntegratedDesktopSessions(projector: SemanticEngine(), router: AppRoutingRegistry(), journal: RequestLedger(),
+            oracle: SessionOracle { .init(onConsole: true, loginDone: true) },
+            permissions: PermissionProbe { .init(accessibility: access.withLock { $0 }, screenRecording: .granted, eventSynthesis: .denied) },
+            makeBackend: { DesktopFixtureObserver(frame: frame) }, makeBridge: {
+                ObservationInputBridge(makeDriver: { driver }, focusedElement: { _, _ in DesktopFixtureObserver.editor })
+            }, cursorSink: nil)
+        let listed = await sessions.executeManage(arguments: ["op": .string("window.list")], context: context)
+        let window = try #require(listed.structuredContent?["result"]?.arrayValue?.first?["window"])
+        func observe(_ ocr: Bool?) async throws -> MCPCallResult {
+            var options: [String: JSONValue] = ["crop": .array([.int(40), .int(20), .int(140), .int(60)]), "maxEdge": .int(280)]
+            options["ocr"] = ocr.map(JSONValue.bool)
+            return try await sessions.observe(["window": window, "image": .object(options)], context: context)
+        }
+
+        let result = try await observe(true)
+        let image = try #require(result.structuredContent?["image"])
+        #expect(image["width"] == .int(280) && image["height"] == .int(120))
+        #expect(result.content.count == 2 && result.structuredContent?["coverage"] == .string("exact_ax"))
+        let hints = try #require(image["ocr"]?["items"]?.arrayValue)
+        let item = try #require(hints.first { $0["text"]?.stringValue?.uppercased() == "EXPORT" })
+        #expect(item["ref"] == nil && !hints.contains { $0["text"]?.stringValue?.uppercased() == "OUTSIDE" })
+        let receipt = try #require(result.structuredContent?["receipt"]?.stringValue)
+        let center = try #require(item["center"])
+        let point = try #require(driver.registered[receipt]?.point(for: center))
+        #expect((70...90).contains(point.x) && (30...40).contains(point.y))
+        guard case .text(let text) = result.content.first else { Issue.record("Missing compact observation"); return }
+        #expect(text.contains("OCR hints") && text.uppercased().contains("EXPORT") && !text.contains("OUTSIDE"))
+
+        for flag in [nil, false] {
+            let ordinary = try await observe(flag)
+            #expect(ordinary.structuredContent?["image"]?["ocr"] == nil)
+            if case .text(let text) = ordinary.content.first { #expect(!text.contains("OCR")) }
+        }
+        access.withLock { $0 = .denied }
+        let repeatImage = try await observe(true)
+        #expect(repeatImage.content.count == 1 && repeatImage.structuredContent?["image"]?["sameImage"] == .bool(true))
+        #expect(repeatImage.structuredContent?["image"]?["ocr"]?["items"]?.arrayValue?.first?["text"] == item["text"])
+        #expect(repeatImage.structuredContent?["coverage"] == .string("pixels_only"))
+        #expect(repeatImage.structuredContent?["inputReceipt"] == .bool(false) && repeatImage.structuredContent?["complete"] == .bool(false))
+        #expect(fixture.writes.isEmpty)
+    }
+
     @MainActor @Test func firstObservedReceiptDrivesTypeAndVerification() async throws {
         let fixture = DesktopFixtureState()
         let context = SessionContext(clientID: "paired", laneID: "desktop", laneKind: .desktop, generation: 43)
@@ -159,6 +217,7 @@ import Testing
 
 private struct DesktopFixtureObserver: BoundAXScanning {
     var includePalette = false
+    var frame: CGImage?
     var value: @Sendable () -> String? = { nil }
     @MainActor static let root = AXUIElementCreateApplication(2_100_001), editor = AXUIElementCreateApplication(2_100_002)
     func inventory(bundleID: String?, windowID: UInt32?, accessibility: Bool) throws -> [WindowDescriptor] {
@@ -176,7 +235,11 @@ private struct DesktopFixtureObserver: BoundAXScanning {
         return BoundAXScan(snapshot: snapshot) { node in node.ref == "e1" ? Self.root : Self.editor }
     }
     func scan(window: WindowDescriptor, surface: DesktopSurface, lane: String) throws -> SemanticSnapshot? { throw fixtureError }
-    func capture(window: WindowDescriptor, crop: RectValue?, maxEdge: Int?, preflight: @Sendable () throws -> Void) async throws -> ImagePayload { throw fixtureError }
+    func capture(window: WindowDescriptor, crop: RectValue?, maxEdge: Int?, preflight: @Sendable () throws -> Void) async throws -> ImagePayload {
+        try preflight()
+        guard let frame else { throw fixtureError }
+        return try WindowCapturer().encode(frame, bounds: window.bounds, crop: crop, maxEdge: maxEdge)
+    }
 }
 
 private var fixtureError: MCLError { .init(code: .staleRef, message: "Fixture rejected unexpected input.") }

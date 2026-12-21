@@ -74,13 +74,17 @@ async function handle({ type, sessionId, nonce, url, title, color, ungroupShared
     groups.delete(session.groupId);
     session.groupId = null;
   }
-  session.tabIds.add(tab.id);
-  session.shared.delete(tab.id);
   try {
-    if (session.groupId == null) {
+    const creating = session.groupId == null;
+    if (creating) {
       session.groupId = await chrome.tabs.group({ tabIds: [tab.id] });
       groups.set(session.groupId, sessionId);
-    } else if (tab.groupId !== session.groupId) {
+    }
+    // onUpdated can fire before group() returns the new group ID. Register
+    // its opener only once that event can be attributed to this session.
+    session.tabIds.add(tab.id);
+    session.shared.delete(tab.id);
+    if (!creating && tab.groupId !== session.groupId) {
       await chrome.tabs.group({ groupId: session.groupId, tabIds: [tab.id] });
     }
     await chrome.tabGroups.update(session.groupId, { title, color });

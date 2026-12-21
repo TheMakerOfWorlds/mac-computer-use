@@ -11,6 +11,11 @@ for line in sys.stdin:
         continue
     method = request.get("method")
     if method == "initialize":
+        gate = os.environ.get("FAKE_SERVER_INIT_GATE")
+        if gate:
+            deadline = time.monotonic() + 5
+            while not Path(gate).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
         result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
                   "serverInfo": {"name": "fixture", "version": "1"}}
         if os.environ.get("FAKE_SERVER_INSTRUCTIONS"):

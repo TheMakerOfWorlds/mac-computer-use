@@ -13,7 +13,8 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 - **Unified native control (`peekaboo`):** One full-capability desktop lane per Mac. Targeted actions run in the background without focusing apps or moving the cursor; pass `foreground: true` only when foreground input is needed. Per-app locking lets parallel agents work on different apps simultaneously; idle Peekaboo stops after 10 minutes and restarts lazily.
 - **Optional native desktop app (`MacControlLanes.app`):** set `desktop_engine = "native"` to run the desktop lane through a signed menu-bar app instead of Peekaboo (`observe`/`act`/`manage`, compact output, background-first, Electron apps included). Peekaboo and Lanes Helper are not required on native installs (if Peekaboo is still installed, the lane falls back to it when the app is unavailable). See [Optional: native desktop app](#optional-native-desktop-app).
 - **Electron background helper (`Lanes Helper.app`):** An invisible (`LSBackgroundOnly`, no Dock or menu-bar icon) LaunchAgent compiled locally from `helper/` with Command Line Tools (`swiftc` / `clang`, no Xcode required). It enables `AXManualAccessibility` + `AXEnhancedUserInterface` per PID and provides `CGEventPostToPid` / SkyLight background click and typing fallbacks for Electron apps (VS Code, Discord, Slack, Claude). It signs with an existing `Developer ID Application` or `Apple Development` identity when available (keeping Accessibility grants across rebuilds); otherwise run `scripts/create-local-signing-identity.sh` once to create a local self-signed identity that the helper build uses automatically (same effect). With ad-hoc signing, `install.sh` and `update.sh` skip rebuilding unless `helper/` source changes, and if a helper update changes the binary, `update.sh` notifies you to re-enable it once in Accessibility.
-- **Concurrent real Chrome profiles (`chrome-<id>`):** Each session opens in its own normal Chrome window behind the user's with inactive new tabs (no focus steal). Sessions don't create tab groups: Chrome saves a group when its window closes, and saved groups can't be removed by an extension, so they would pile up in the profile. Unused initial `about:blank` tabs are cleaned up automatically once the first real tab exists (never touching user tabs), and `chrome.debugger` automatically detaches after 45 s of inactivity (configurable via `AGENT_CHROME_IDLE_DETACH_TIMEOUT`; `0` disables) to clear Chrome's yellow debugging infobar without closing tabs, transparently re-attaching on the next tool call. Multiple agents can share the same profile concurrently in separate windows.
+- **Concurrent real Chrome profiles (`chrome-<id>`)** request a background window and inactive tabs. Chrome chooses where to put additional tabs. Extension sessions skip saved tab groups and clean up their own unused initial `about:blank` tab. Agents can share a profile, including its cookies and storage. For isolation, use a fresh headless lane or a separate worker.
+  - With one idle tab, the lane requests debugger detachment after 45 seconds (`AGENT_CHROME_IDLE_DETACH_TIMEOUT=0` disables it). Playwright Extension 0.7.0 rejects this request, so the debugger stays attached and the infobar can remain visible. The lane stops requesting idle detachment on that connection.
   - *Optional tip:* if you also want to suppress the yellow infobar during active tool calls, launch Chrome with `--silent-debugger-extension-api` (only applies when Chrome is started with that flag; `mac-control-lanes` never restarts your running Chrome).
   - *Optional CDP transport:* set `chrome_transport = "auto"` (CDP when Chrome's remote debugging is on, else the extension) or `"cdp"` to use Chrome 144+'s built-in consent-based debugging instead of the extension. It cannot be detached by password-manager popups, but Chrome asks you to Allow each new connection and shows its automation bar while connected, so the extension stays the default. See [Optional: Chrome CDP and colored Tab Groups](#optional-chrome-cdp-and-colored-tab-groups).
 - **Headless Chrome (`chrome-headless`):** An optional invisible browser agents can pick for searches and page reads that need no login. Each session gets its own fresh in-memory profile (nothing saved, never on screen); it stops after 10 idle minutes. Set `headless = false` to remove it.
@@ -35,6 +36,29 @@ Give multiple MCP clients named access to your Mac desktop and to individual, si
 - **Cleanup:** close tabs, windows, and apps you opened only for the task (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which.
 - **Bugs:** if you hit a bug or rough edge in these tools, tell the user and offer to fix it and open a PR to `TheMakerOfWorlds/mac-computer-use` for review; only do so if they agree.
 
+## Recovering an interrupted browser action
+
+On a signed-in Chrome lane, supported actions such as `browser_click`, `browser_type`, `browser_fill_form`, and `browser_press_key` return an action receipt. Check the tool's schema for `actionId`. Tab management, navigation and headless lanes do not use these receipts.
+
+For a consequential action, generate a fresh UUID **before** calling the tool and keep it until the outcome is clear. For example, a `browser_click` on a save button could use these arguments.
+
+```json
+{"target":"e42","actionId":"52291cd9-261b-402e-95aa-cc9493b82beb","expectText":"Changes saved"}
+```
+
+If the connection drops, call `browser_action_status` with the same `actionId` on the same profile and Mac. This works after a client restart without reopening the browser. The lane rejects duplicate IDs for 30 days, even across sessions. Omitting the ID generates one, which you may never receive if the reply is lost.
+
+| Receipt | What to do |
+| --- | --- |
+| `returned` | The browser tool returned successfully. Check the site for any consequential result. |
+| `text_observed` | The requested text was visible after the action. It could already have been there. |
+| `text_unconfirmed` | The action returned but the optional five-second text check failed. Inspect the site before trying again. |
+| `unconfirmed` or no receipt | The outcome is unknown. Check the site before deciding whether another action is needed. |
+
+The lane reserves the ID before dispatch. It stores a hash of the profile and UUID, tool name, time and state in the private file `~/.config/mac-control-lanes/browser-receipts/actions.sqlite3`. The journal excludes URLs, tool arguments, expected text, responses and images. Expired entries are pruned on the next reservation. Receipts cannot restore a tab or reverse an action.
+
+Cancellation prevents queued actions from being sent. An action already sent to Chrome or another Mac can still finish. After a forced tab detachment, dismiss any blocking popup and inspect `browser_tabs` with `action: "list"`, a snapshot or a screenshot to confirm the target before acting again.
+
 ## Optional: Chrome CDP and colored Tab Groups
 
 Only for `chrome_transport = "auto"` or `"cdp"` (default `"extension"` needs none of this). For signed-in CDP lanes, [Chrome 144+ supports a consent prompt](https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session). Enable remote debugging at `chrome://inspect/#remote-debugging` and approve the broker connection in Chrome. Restarting Chrome or the broker may require new approval. `doctor.sh` only checks the loopback listener and existing broker health; a listener alone does **not** prove approval.
@@ -48,6 +72,14 @@ To color and label your CDP session tabs, open `chrome://extensions`, enable **D
 Set `desktop_engine = "native"` in `~/.config/mac-control-lanes/config.toml` and re-run `./install.sh --skip-chrome-bootstrap`. By default (`native_app_source = "auto"`), the installer and auto-updater download the latest signed, notarized `MacControlLanes.app` from GitHub Releases (verifying its manifest signature, checksum, notarization staple, and team identity) with no Xcode or Apple Developer account required, falling back to a local Swift 6.1+ / Developer ID build when no release is available. Set `native_app_source = "local"` to force local builds; see [docs/release-builds.md](docs/release-builds.md) for maintainer publishing and client options. Without a release or local toolchain/identity the install is skipped, an installed app is kept, and the lane keeps using Peekaboo.
 
 Once, grant **MacControlLanes** Accessibility and Screen & System Audio Recording (menu-bar icon → **Setup & Permissions**, or System Settings → Privacy & Security). The app pairs its command-line client on first start and turns on **Start at Login** (switch it off in the menu-bar icon; it stays off). New sessions of the desktop lane then use the app; `./doctor.sh` reports `OK   Mac Control Lanes app ready`.
+
+If a window's accessibility tree omits labels, use `observe` with an updated native app that lists `image.ocr` in its tool schema.
+
+```json
+{"window":"w_example","image":{"ocr":true,"maxEdge":1280}}
+```
+
+Apple Vision reads the cropped and scaled screenshot locally, using the existing screen recording permission. It returns up to 32 labels of at most 128 UTF-8 bytes each. Compact output includes their centers in top-left image pixels. Clients receiving structured output also get confidence and bounding boxes in `image.ocr.items`. Check the screenshot before using a center as a `space: "image"` point with the same input receipt. OCR creates no accessibility references and performs no input. A recognition failure leaves the rest of the observation available.
 
 On native installs, Peekaboo and Lanes Helper are not needed — `install.sh` (including `--peekaboo-only`), `doctor.sh`, `update.sh`, and `bootstrap-chrome` all skip them and use `MacControlLanes.app` directly. To remove Peekaboo and Lanes Helper after switching to native:
 - Unload and remove `~/Library/LaunchAgents/com.mac-control-lanes.helper.plist` (`launchctl bootout gui/$(id -u)/com.mac-control-lanes.helper`) and `~/Library/LaunchAgents/com.peekaboo.bridge.plist` if present (`launchctl bootout gui/$(id -u)/com.peekaboo.bridge`).

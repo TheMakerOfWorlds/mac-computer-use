@@ -93,6 +93,11 @@ class ExtensionSession {
       );
     }
     this.createRequests = new Set();
+    this.removeRequests = new Map();
+    this.detachRequests = new Map();
+    this.infoRequests = new Map();
+    this.targetIds = new Map();
+    this.popupCandidates = new Set();
     this.attachRequests = new Map(); // reqId -> tabId
     this.inflightCommands = new Set(); // outgoing extension/CDP request IDs awaiting reply
     this.requests = new Map();
@@ -157,9 +162,17 @@ class ExtensionSession {
         continue;
       if (this.inflightCommands.size > 0 || this.pendingAttachTabs.size > 0 || this.knownTabs.size > 1)
         break;
-      this.attachedTabs.delete(tabId);
+      const reply = await this.request('chrome.debugger.detach', [{ tabId }]);
+      if (!reply || reply.error) {
+        if (/unknown method|not supported/i.test(JSON.stringify(reply?.error)))
+          this.idleDetachMs = 0;
+        else
+          this.resetIdleTimer();
+        break;
+      }
+      if (!this.attachedTabs.delete(tabId))
+        continue;
       this.idleDetached.set(tabId, { id: tabId });
-      await this.request('chrome.debugger.detach', [{ tabId }]);
       // Inform BrowserModel so Playwright cleanly drops its stale CRPage/utilityScript
       // while leaving the Chrome tab open in the agent's tab group.
       try {
@@ -275,6 +288,9 @@ class ExtensionSession {
       return this.rawSend(data, ...rest);
     }
 
+    if (message.method === 'chrome.tabs.remove' && message.id !== undefined)
+      this.removeRequests.set(message.id, [params[0]].flat());
+
     if (message.method === 'chrome.debugger.attach') {
       const [target] = params;
       if (target && target.tabId !== undefined) {
@@ -288,20 +304,15 @@ class ExtensionSession {
       return this.rawSend(data, ...rest);
     }
 
-    if (message.method === 'chrome.debugger.detach') {
-      const [target] = params;
-      if (target && target.tabId !== undefined) {
-        this.pendingAttachTabs.delete(target.tabId);
-        this.attachedTabs.delete(target.tabId);
-        this.idleDetached.delete(target.tabId);
-        this.failedAttachTabs.delete(target.tabId);
-      }
-      return this.rawSend(data, ...rest);
-    }
+    if (message.method === 'chrome.debugger.detach' && message.id !== undefined && params[0]?.tabId !== undefined)
+      this.detachRequests.set(message.id, params[0].tabId);
 
     if (message.method === 'chrome.debugger.sendCommand') {
       const [target, cdpMethod, cdpParams] = params;
       const tabId = target && target.tabId;
+      if (tabId !== undefined && !target.sessionId && cdpMethod === 'Target.getTargetInfo' &&
+          !cdpParams?.targetId && message.id !== undefined)
+        this.infoRequests.set(message.id, tabId);
       if (
         tabId !== undefined &&
         tabId === this.initialBlankTabId &&
@@ -327,6 +338,33 @@ class ExtensionSession {
     return this.rawSend(data, ...rest);
   }
 
+  _forgetTab(tabId) {
+    for (const collection of [this.owned, this.knownTabs, this.tabUrls, this.navigatedTabs, this.attachedTabs,
+      this.pendingAttachTabs, this.idleDetached, this.failedAttachTabs, this.targetIds, this.popupCandidates])
+      collection.delete(tabId);
+    if (this.initialBlankTabId === tabId)
+      this.initialBlankTabId = null;
+    this._notifyAttachResult(tabId, false);
+    this.resetIdleTimer();
+  }
+
+  _recordTarget(tabId, info) {
+    if (!this.knownTabs.has(tabId) || !info?.targetId || info.type !== 'page')
+      return;
+    this.targetIds.set(tabId, info.targetId);
+    if (info.url && !isBlankOrConnectUrl(info.url))
+      this._markTabNavigated(tabId, info.url);
+    if (!this.popupCandidates.delete(tabId) || !info.openerId || this.owned.has(tabId))
+      return;
+    for (const owner of this.owned) {
+      if (this.targetIds.get(owner) === info.openerId) {
+        this.owned.add(tabId);
+        this._maybeCloseUnusedInitialBlank(tabId);
+        return;
+      }
+    }
+  }
+
   _maybeCloseUnusedInitialBlank(newTabId) {
     if (!this.ownNewWindowLaunch)
       return;
@@ -339,12 +377,6 @@ class ExtensionSession {
       isBlankOrConnectUrl(this.tabUrls.get(blankId))
     ) {
       this.initialBlankTabId = null;
-      this.owned.delete(blankId);
-      this.knownTabs.delete(blankId);
-      this.attachedTabs.delete(blankId);
-      this.pendingAttachTabs.delete(blankId);
-      this.idleDetached.delete(blankId);
-      this.failedAttachTabs.delete(blankId);
       void this.request('chrome.tabs.remove', [blankId]);
     }
   }
@@ -355,6 +387,29 @@ class ExtensionSession {
       return;
     if (message.id !== undefined) {
       this.inflightCommands.delete(message.id);
+      if (this.detachRequests.has(message.id)) {
+        const tabId = this.detachRequests.get(message.id);
+        this.detachRequests.delete(message.id);
+        if (!message.error) {
+          this.pendingAttachTabs.delete(tabId);
+          this.attachedTabs.delete(tabId);
+          this.idleDetached.delete(tabId);
+          this.failedAttachTabs.delete(tabId);
+        }
+      }
+      if (this.infoRequests.has(message.id)) {
+        const tabId = this.infoRequests.get(message.id);
+        this.infoRequests.delete(message.id);
+        this._recordTarget(tabId, message.result?.targetInfo);
+      }
+      if (this.removeRequests.has(message.id)) {
+        const tabIds = this.removeRequests.get(message.id);
+        this.removeRequests.delete(message.id);
+        if (!message.error) {
+          for (const tabId of tabIds)
+            this._forgetTab(tabId);
+        }
+      }
       const resolve = this.requests.get(message.id);
       if (resolve) {
         this.requests.delete(message.id);
@@ -363,6 +418,8 @@ class ExtensionSession {
         const tabId = this.attachRequests.get(message.id);
         this.attachRequests.delete(message.id);
         this.pendingAttachTabs.delete(tabId);
+        if (!this.knownTabs.has(tabId))
+          return;
         if (!message.error) {
           this.attachedTabs.add(tabId);
           this.idleDetached.delete(tabId);
@@ -371,11 +428,7 @@ class ExtensionSession {
           this.resetIdleTimer();
         } else if (/not owned by this client/.test(JSON.stringify(message.error))) {
           // The extension released the tab (e.g. the user dragged it out of the group): stop retrying.
-          this.attachedTabs.delete(tabId);
-          this.knownTabs.delete(tabId);
-          this.failedAttachTabs.delete(tabId);
-          this.idleDetached.delete(tabId);
-          this._notifyAttachResult(tabId, false);
+          this._forgetTab(tabId);
         } else {
           this.attachedTabs.delete(tabId);
           this.failedAttachTabs.add(tabId);
@@ -397,7 +450,7 @@ class ExtensionSession {
     switch (message.method) {
       case 'chrome.tabs.onCreated': {
         const tab = params[0];
-        if (!tab || tab.id === undefined)
+        if (!tab || tab.id === undefined || this.knownTabs.has(tab.id))
           break;
         this.knownTabs.add(tab.id);
         const url = String(tab.url || tab.pendingUrl || '');
@@ -407,15 +460,17 @@ class ExtensionSession {
         const hasForeignOpener = tab.openerTabId !== undefined && !this.owned.has(tab.openerTabId);
         if (
           !this.initialized &&
+          this.initialBlankTabId === null &&
           !hasForeignOpener &&
           (isConnectPage || (this.ownNewWindowLaunch && looksLikeNewWindowFirstTab && (url === 'about:blank' || url === '')))
         ) {
           this.owned.add(tab.id);
-          if (this.initialBlankTabId === null)
-            this.initialBlankTabId = tab.id;
+          this.initialBlankTabId = tab.id;
         } else if (this.initialized && tab.openerTabId !== undefined && this.owned.has(tab.openerTabId)) {
           this.owned.add(tab.id);
           this._maybeCloseUnusedInitialBlank(tab.id);
+        } else if (this.initialized && tab.openerTabId === undefined) {
+          this.popupCandidates.add(tab.id);
         }
         this.resetIdleTimer();
         break;
@@ -468,18 +523,9 @@ class ExtensionSession {
         break;
       }
       case 'chrome.tabs.onRemoved': {
-        const removedId = params[0];
-        this.owned.delete(removedId);
-        this.knownTabs.delete(removedId);
-        this.tabUrls.delete(removedId);
-        this.navigatedTabs.delete(removedId);
-        this.attachedTabs.delete(removedId);
-        this.pendingAttachTabs.delete(removedId);
-        this.idleDetached.delete(removedId);
-        this.failedAttachTabs.delete(removedId);
-        if (this.initialBlankTabId === removedId)
-          this.initialBlankTabId = null;
-        this.resetIdleTimer();
+        if (this.attachedTabs.has(params[0]) && ![...this.removeRequests.values()].some(ids => ids.includes(params[0])))
+          notifyStatus({ targetChanged: true });
+        this._forgetTab(params[0]);
         break;
       }
       case 'chrome.debugger.onDetach': {
@@ -494,9 +540,12 @@ class ExtensionSession {
           // Chrome force-detaches (target_closed) while another extension's frame, such as a
           // password-manager popup, is in the tab. The tab stays open. The extension re-announces it
           // once right away; if the popup is still up then, reconnect on the agent's next tool call.
-          if (reason === 'target_closed' && wasAttached && this.knownTabs.has(source.tabId)) {
+          const removing = [...this.removeRequests.values()].some(ids => ids.includes(source.tabId));
+          if (reason === 'target_closed' && wasAttached && !removing && this.knownTabs.has(source.tabId)) {
             this.idleDetached.set(source.tabId, { id: source.tabId });
             notifyStatus({ idleDetached: true, forced: true });
+          } else if (wasAttached && !removing) {
+            notifyStatus({ targetChanged: true });
           }
         }
         break;
@@ -519,6 +568,11 @@ class ExtensionSession {
     this.idleDetached.clear();
     this.failedAttachTabs.clear();
     this.inflightCommands.clear();
+    this.infoRequests.clear();
+    this.removeRequests.clear();
+    this.detachRequests.clear();
+    this.targetIds.clear();
+    this.popupCandidates.clear();
     for (const set of this.attachWaiters.values()) {
       for (const resolve of set)
         resolve(false);
@@ -535,9 +589,12 @@ class ExtensionSession {
     if (!this.isOpen())
       return Promise.resolve(undefined);
     const id = `agent-control-${++nextRequestId}`;
+    if (method === 'chrome.tabs.remove')
+      this.removeRequests.set(id, [params[0]].flat());
     return new Promise(resolve => {
       const timer = setTimeout(() => {
         this.requests.delete(id);
+        this.removeRequests.delete(id);
         resolve(undefined);
       }, REQUEST_TIMEOUT_MS);
       this.requests.set(id, message => {
@@ -549,6 +606,7 @@ class ExtensionSession {
       } catch {
         clearTimeout(timer);
         this.requests.delete(id);
+        this.removeRequests.delete(id);
         resolve(undefined);
       }
     });
@@ -567,6 +625,7 @@ class ExtensionSession {
     this.failedAttachTabs.clear();
     const attempted = [...this.owned];
     const closedIds = [];
+    const releasedIds = [];
     const failedIds = [];
     const replies = await Promise.all(
       attempted.map(async tabId => ({ tabId, reply: await this.request('chrome.tabs.remove', [tabId]) }))
@@ -574,8 +633,9 @@ class ExtensionSession {
     for (const { tabId, reply } of replies) {
       if (reply && !reply.error) {
         closedIds.push(tabId);
-        this.owned.delete(tabId);
-        this.knownTabs.delete(tabId);
+      } else if (/not owned by this client/.test(JSON.stringify(reply?.error))) {
+        releasedIds.push(tabId);
+        this._forgetTab(tabId);
       } else {
         failedIds.push(tabId);
       }
@@ -589,6 +649,7 @@ class ExtensionSession {
       closed: closedIds.length,
       attempted,
       closedIds,
+      releasedIds,
       failedIds,
     };
   }
@@ -599,11 +660,13 @@ async function closeAgentTabs() {
   const liveBroker = [...brokerSessions];
   const attempted = [];
   const closedIds = [];
+  const releasedIds = [];
   const failedIds = [];
   for (const session of live) {
     const res = await session.closeTabs();
     attempted.push(...res.attempted);
     closedIds.push(...res.closedIds);
+    releasedIds.push(...res.releasedIds);
     failedIds.push(...res.failedIds);
   }
   for (const handle of liveBroker) {
@@ -618,6 +681,7 @@ async function closeAgentTabs() {
     closed: closedIds.length,
     attempted,
     closedIds,
+    releasedIds,
     failedIds,
     connected: live.length > 0 || liveBroker.length > 0,
   };

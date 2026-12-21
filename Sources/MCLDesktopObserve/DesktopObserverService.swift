@@ -229,13 +229,13 @@ public actor DesktopObserverService: DesktopObserverProtocol {
     }
 
     public func observeWindow(windowHandle: String, surface: String = "window", sinceReceipt: String? = nil, find: FindQuery? = nil,
-                              includeImage: Bool = false, crop: RectValue? = nil, maxEdge: Int? = nil, context: SessionContext,
-                              registerInput: (@MainActor @Sendable (ObservationEvidence) throws -> Void)?) async throws -> MCPCallResult {
+                              includeImage: Bool = false, crop: RectValue? = nil, maxEdge: Int? = nil, ocr: Bool = false, context: SessionContext,
+                              registerInput: (@MainActor @Sendable (ObservationEvidence) throws -> Void)? = nil) async throws -> MCPCallResult {
         try await admitLockedSession()
         try gate()
         guard context.clientID == owner.clientID, context.laneID == owner.laneID, context.laneKind == owner.laneKind,
               context.generation == owner.generation else { throw MCLError(code: .staleRef, message: "Handle belongs to a different observation session.") }
-        guard let scope = DesktopSurface(rawValue: surface), includeImage || (crop == nil && maxEdge == nil) else {
+        guard let scope = DesktopSurface(rawValue: surface), includeImage || (crop == nil && maxEdge == nil && !ocr) else {
             throw MCLError(code: .invalidRequest, message: "Unknown surface or image options without an image request.")
         }
         let requested = try resolve(windowHandle)
@@ -293,6 +293,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         try revalidate()
         var image: ImagePayload?
         var imageOmission: String?
+        var hints: ScreenshotOCR?
         if includeImage {
             if scope == .menu || (scope == .dialog && dialogID != window.windowID) { imageOmission = "no_exact_surface_pixels" }
             else if grants.screenRecording != .granted { imageOmission = "screen_recording_denied" }
@@ -307,6 +308,12 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                 catch let error as MCLError { try gate(); throw error }
                 catch { try gate(); throw MCLError(code: .windowTargetUnverified, message: "Exact window capture failed.") }
                 try revalidate()
+                if ocr, let image {
+                    try check()
+                    hints = try await ScreenshotOCR.recognize(image)
+                    try check()
+                    try revalidate()
+                }
             }
         }
         if snapshot == nil && imageOmission == "screen_recording_denied" {
@@ -362,6 +369,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
             var info: [String: JSONValue] = ["imageID": .string(payload.imageID), "sha256": .string(payload.sha256),
                                              "width": .int(Int64(payload.width)), "height": .int(Int64(payload.height)), "scale": .double(payload.scale)]
             if let origin = payload.cropOrigin { info["cropOrigin"] = .array([origin.x, origin.y, origin.width, origin.height].map(JSONValue.double)) }
+            info["ocr"] = hints?.metadata
             if let base64 = payload.dataBase64, !payload.sameImage {
                 imageBlock = .image(dataBase64: base64, mimeType: payload.mimeType)
             } else {
@@ -418,7 +426,8 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         if let reason = snapshot?.truncatedBy ?? (snapshot != nil && metadata["complete"] == .bool(false) ? "budget" : nil) {
             header += " partial=\(reason)"
         }
-        let displayed = header + (text.isEmpty || text.hasPrefix(" ") || text.hasPrefix("\n") ? text : "\n" + text)
+        var displayed = header + (text.isEmpty || text.hasPrefix(" ") || text.hasPrefix("\n") ? text : "\n" + text)
+        if let hints { displayed += "\n" + hints.compactText }
         content.append(.text(imageOmission == nil ? displayed : displayed + "\nno image"))
         if let imageBlock { content.append(imageBlock) }
         if let projectionReceipt {

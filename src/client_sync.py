@@ -213,6 +213,7 @@ def render_gemini_md(raw, cfg):
         desktop_line = (
             "- `peekaboo*` (native apps): background by default via `observe`/`act`/`manage`; "
             "`act` accepts `foreground: true` for web pages or apps that ignore background input. "
+            "For missing labels, try `observe` with `image.ocr` if listed and check the screenshot before acting. "
             "Restore minimized/off-screen windows with `manage` before acting, and re-`observe` before retrying an unconfirmed action.\n"
         )
     else:
@@ -228,7 +229,8 @@ def render_gemini_md(raw, cfg):
         "## How they work\n"
         f"{desktop_line}"
         "- Browser work (clicking, logins, pages that need a real browser): use the `chrome-*` lanes (real Chrome with the user's logins) or `chrome-headless` (public pages) rather than a client's built-in, in-app or preview browser, unless the user asks for that one. Plain lookups can stay on web search/fetch.\n"
-        "- `chrome-*` (real profiles): own background window behind the user's with inactive new tabs; other agents may share the profile in separate windows—use your own tabs. Call `chrome_profile_auth_status` if unsure which profile. For a tab you did not open, use `peekaboo` via AX.\n"
+        "- Each real Chrome session requests its own background window behind the user's. Chrome chooses tab placement. Use only your tabs. Cookies are shared within a profile. Call `chrome_profile_auth_status` if unsure which profile. For a tab you did not open, use `peekaboo` via AX.\n"
+        "- For consequential Chrome actions that support `actionId`, supply a fresh UUID. If interrupted, check `browser_action_status` with that ID and inspect the site before repeating.\n"
         "- Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "- If your provider allows it, solve CAPTCHAs.\n"
         "- Verification codes (text/SMS, iMessage, email, Apple device prompt), in any browser including built-in/preview ones: codes sent to the user's phone or email normally reach this Mac, so get them yourself before asking. Pick text or email if the site offers a choice, then check Messages (`~/plugins/imessage-agent` `search` if it can read them, else the Messages app via `peekaboo`), the account's email (email tools or its inbox in Chrome), and Notification Center or an on-screen Apple prompt via `peekaboo` (click Allow on the prompt for your sign-in, then read the code). Use only a code that arrived after you requested it; allow ~30-60 s and resend once if nothing arrives. Only after that, or for a phone-only step (authenticator app, push approval, voice call), ask the user, once you have done what else you can, and say what you tried. Close what you opened.\n"

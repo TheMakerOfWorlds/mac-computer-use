@@ -100,6 +100,8 @@ class DetachedPageResponsePatchTest(unittest.TestCase):
         text = copy.read_text()
         self.assertIn("globalThis.__mclCreateBrowser", text)
         self.assertIn("DETACHED_PAGE_MESSAGE", text)
+        self.assertEqual(text.count('!/^(?:chrome-extension|chrome|devtools):/i.test(element.src || "")'), 1)
+        self.assertEqual(text.count('frame.parentFrame() && !frame.url() ? [] : frame.webmcp.tools('), 1)
         self.assertIn('process.env.PWTEST_EXTENSION_NEW_WINDOW !== "false"', text)
         self.assertNotIn('args.push("--new-window", "--open-in-background")', text)
         # Sessions never ask the extension for a tab group (Chrome would save it when the window closes).

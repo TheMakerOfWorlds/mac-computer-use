@@ -494,6 +494,7 @@ for line in sys.stdin:
 
         # 2. SIGTERM shutdown must NOT send SIGUSR2
         c2 = RpcClient(cmd, self.env)
+        self.addCleanup(c2.close)
         c2.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
         c2.wait_id(1)
         c2.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_snapshot", "arguments": {}}})
@@ -1224,8 +1225,7 @@ for line in sys.stdin:
         self.assertIsNone(client.wait_id(3, timeout=0.3))  # no reply for the cancelled request
         self.assertIn('"requestId": 3', seen.read_text())
 
-    def test_34_chrome_strips_isolated_context_and_compacts_responses_and_tools(self):
-        """Verify isolatedContext stripping, schema pruning, and response token compaction."""
+    def test_34_chrome_rejects_isolation_and_compacts_responses_and_tools(self):
         backend = self._write_script(
             "backend_ch_compact.py",
             """
@@ -1294,9 +1294,12 @@ for line in sys.stdin:
         self.assertNotIn("browser_video_show_actions", lean_names)
         self.assertNotIn("browser_annotate", lean_names)
 
-        # isolatedContext must be stripped before reaching backend
         client.send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_tabs", "arguments": {"action": "new", "isolatedContext": "agent-e"}}})
-        t3 = client.wait_id(3)["result"]["content"][0]["text"]
+        rejected = client.wait_id(3)["result"]
+        self.assertTrue(rejected["isError"])
+        self.assertIn("shares this profile", rejected["content"][0]["text"])
+        client.send({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "browser_tabs", "arguments": {"action": "new", "isolatedContext": "default"}}})
+        t3 = client.wait_id(5)["result"]["content"][0]["text"]
         self.assertIn("has_isolated=False", t3)
         self.assertIn("### Open tabs", t3)
 

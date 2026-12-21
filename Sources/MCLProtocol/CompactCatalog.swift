@@ -1,7 +1,7 @@
 import MCLContracts
 
 public enum CompactCatalog {
-    public static let instructions = "Background-first; pass foreground: true on act for web pages or apps that ignore background input. Act on a receipt or window. Points: [x,y] or 'x,y' are global Quartz; {space:window|image,x,y,imageID?} or element ref. Inspect uncertain results; never replay."
+    public static let instructions = "Background-first. Pass foreground: true on act for web pages or apps that ignore background input. Act on a receipt or window. Use [x,y] or 'x,y' for global Quartz, {space:window|image,x,y,imageID?} for local points, or an element ref. For missing labels, observe with image:{ocr:true} and check hints against the image. Inspect uncertain results before repeating."
 
     public static func desktopTools() -> [MCPToolDefinition] { desktop }
     public static func browserTools() -> [MCPToolDefinition] { browser }
@@ -61,20 +61,20 @@ public enum CompactCatalog {
         let batch = array(reference("#/properties/steps/oneOf/0"), 1...MCLConstants.maxBatchSteps)
         let schema = object(["receipt": text, "window": text, "requestID": text, "foregroundGrant": text, "foreground": flag,
             "steps": .object(["oneOf": .array([step, batch])])], "steps")
-        return .init(name: "act", description: "Act", inputSchema: schema)
+        return .init(name: "act", description: "", inputSchema: schema)
     }()
 
     private static let desktop: [MCPToolDefinition] = [
         tool("observe", "Inspect", ["window": text, "surface": choices("window dialog menu"),
             "since": text, "limit": integer, "find": object(["text": text, "role": text, "within": text]),
-            "image": object(["crop": array(integer), "maxEdge": integer])], "window"),
+            "image": object(["crop": array(integer), "maxEdge": integer, "ocr": flag])], "window"),
         act,
-        tool("manage", "Manage", [
+        tool("manage", "", [
             "op": choices("app.list app.launch app.quit window.list window.geometry window.close window.minimize window.restore window.zoom window.focus window.place space.list clipboard.read clipboard.write"),
             "app": text, "window": text, "space": text, "text": text, "all": flag, "requestID": text, "foregroundGrant": text,
             "geometry": object(["x": integer, "y": integer, "width": integer, "height": integer])], "op"),
         tool("status", "Ready", [:]),
-        tool("verify_state", "Verify", ["window": text, "timeoutMs": integer,
+        tool("verify_state", "", ["window": text, "timeoutMs": integer,
             "expect": object(["windowExists": flag, "bounds": array(integer), "elements": array(object([
                 "match": object(["id": text, "role": text, "label": text]), "exists": flag, "enabled": flag,
                 "selected": flag, "value": scalar], "match"))])], "window expect"),

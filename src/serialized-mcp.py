@@ -46,6 +46,8 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import chrome_actions
+
 try:
     import helper_client
 except Exception:
@@ -181,11 +183,12 @@ def chrome_instructions():
     return (
         f"Real Google Chrome, profile {identity} on this Mac, with its logins, cookies, extensions and history.{hint} Call `{PROFILE_AUTH_TOOL_NAME}` if unsure which profile (read-only).\n"
         f"{PREFER_LANES_LINE}\n"
-        "Defaults: own background window behind the user's with inactive new tabs; other agents may share this profile in separate windows—use your own tabs.\n"
+        "Chrome chooses where new tabs open. Other agents may share this profile and its cookies. Use only your own tabs.\n"
         "Logins: use autofill with the most likely account (a wrong account or failed try is fine; retry sensibly), always report which account was used, and prefer not to show passwords in plain text.\n"
         "If your provider allows it, solve CAPTCHAs.\n"
         f"{CODES_SHORT_LINE}\n"
         "User's tab (one you did not open): use `peekaboo` on Chrome's AX tree.\n"
+        "For consequential actions supply a fresh UUID actionId and optional expectText. After interruption check browser_action_status and the site; never blindly repeat.\n"
         "Cleanup: close tabs/windows you opened (`browser_tabs` close / `browser_close`); leave open only if the user needs them and say which. Output >24h/200MB is pruned.\n"
         f"{bug_to_pr_line()}"
     )
@@ -1105,8 +1108,15 @@ def _effective_deadline(deadline):
     return deadline
 
 
-def acquire_session_lock(deadline, timeout_total, label):
+def check_cancelled(request_id):
+    with pending_lock:
+        if request_id in cancelled_requests:
+            raise CallCancelledError("MCP request cancelled by client")
+
+
+def acquire_session_lock(deadline, timeout_total, label, request_id):
     while True:
+        check_cancelled(request_id)
         eff_deadline = _effective_deadline(deadline)
         now = time.monotonic()
         if shutting_down:
@@ -1120,13 +1130,14 @@ def acquire_session_lock(deadline, timeout_total, label):
             return
 
 
-def acquire_flock(fd, mode, label, deadline=None, timeout_total=None):
+def acquire_flock(fd, mode, label, deadline=None, timeout_total=None, request_id=None):
     timeout = timeout_total if timeout_total is not None else lock_wait_timeout()
     start = time.monotonic()
     base_deadline = deadline if deadline is not None else (start + timeout)
     warned_at = 0.0
     delay = 0.02
     while True:
+        check_cancelled(request_id)
         try:
             fcntl.flock(fd, mode | fcntl.LOCK_NB)
             return
@@ -1173,7 +1184,6 @@ def chrome_needs_handshake_lock(message):
 
 
 def sanitize_chrome_call(message, line):
-    """Strip parameters unsupported on attached Chrome (such as isolatedContext on browser_tabs)."""
     if not chrome:
         return message, line
     params = message.get("params")
@@ -1181,6 +1191,9 @@ def sanitize_chrome_call(message, line):
         return message, line
     args = params.get("arguments")
     if isinstance(args, dict) and "isolatedContext" in args:
+        if args["isolatedContext"] != "default":
+            raise ValueError("Not sent: attached Chrome shares this profile's cookies and storage. "
+                             "Use a fresh headless lane or a separate worker for isolation.")
         cleaned = copy.deepcopy(message)
         cleaned["params"]["arguments"].pop("isolatedContext", None)
         return cleaned, encode(cleaned)
@@ -1713,11 +1726,23 @@ def describe_tools(line):
     if chrome:
         if not chrome_all_tools_enabled():
             tools[:] = [t for t in tools if not (isinstance(t, dict) and t.get("name") in CHROME_HIDDEN_TOOLS)]
+        can_verify = any(tool.get("name") == "browser_wait_for" for tool in tools)
         for tool in tools:
+            if tool.get("name") in chrome_actions.TRACKED:
+                properties = tool["inputSchema"].setdefault("properties", {})
+                properties["actionId"] = chrome_actions.ACTION_ID
+                if can_verify:
+                    properties["expectText"] = chrome_actions.EXPECT_TEXT
             if tool.get("name") == "browser_close":
                 tool["description"] = CLOSE_DESCRIPTION
             elif tool.get("name") == "browser_navigate":
                 tool["description"] = navigate_description()
+            elif tool.get("name") == "browser_tabs":
+                schema = tool.get("inputSchema") or {}
+                (schema.get("properties") or {}).pop("isolatedContext", None)
+                tool["description"] = "List, create, close, or select a tab. Tabs share this Chrome profile's cookies and storage."
+        if not any(tool.get("name") == chrome_actions.STATUS_TOOL for tool in tools):
+            tools.append(chrome_actions.STATUS_SCHEMA)
         if not any(tool.get("name") == PROFILE_AUTH_TOOL_NAME for tool in tools):
             tools.append(
                 {
@@ -1915,13 +1940,6 @@ def profile_auth_response(request_id, arguments):
     )
 
 
-def register_response(gen, request_id):
-    event = threading.Event()
-    with pending_lock:
-        pending[(gen, request_id)] = [event, None]
-    return event
-
-
 def wait_for_response(gen, request_id, event, proc, timeout=None):
     deadline = (time.monotonic() + timeout) if timeout is not None else None
     key = (gen, request_id)
@@ -2007,9 +2025,7 @@ def read_child(gen, proc):
                             waiter[1] = line
                             waiter[0].set()
                             continue
-                    # Never forward internal proxy handshake/reobs replies to the client.
-                    if isinstance(request_id, str) and request_id.startswith(("__ser_init_", "__ser_tools_", "__ser_reobs_", "__ser_connect_")):
-                        continue
+                    continue
             # Unsolicited notification or backend->client request (has "method").
             write_line(line)
     except Exception:
@@ -2056,8 +2072,8 @@ def mark_child_stopped_locked(for_idle=False):
     backend_cond.notify_all()
 
 
-def read_janitor(j_read, j_ready, j_results):
-    global chrome_idle_detached, chrome_connected
+def read_janitor(j_read, j_ready, j_results, gen):
+    global chrome_idle_detached, chrome_connected, chrome_revision
     buffer = b""
     try:
         while True:
@@ -2073,13 +2089,17 @@ def read_janitor(j_read, j_ready, j_results):
                     continue
                 if status.get("ready"):
                     j_ready.set()
-                elif status.get("idleDetached"):
+                elif status.get("idleDetached") or status.get("disconnected") or status.get("targetChanged"):
                     with backend_lock:
-                        chrome_idle_detached = True
-                elif status.get("disconnected"):
-                    with backend_lock:
-                        chrome_connected = False
-                        chrome_idle_detached = False
+                        if gen != backend_gen or gen in retired_gens:
+                            continue
+                        if status.get("forced") or status.get("targetChanged") or (status.get("disconnected") and chrome_connected):
+                            chrome_revision += 1
+                        if status.get("disconnected"):
+                            chrome_connected = False
+                            chrome_idle_detached = False
+                        elif status.get("idleDetached"):
+                            chrome_idle_detached = True
                 else:
                     j_results.put(status)
     except OSError:
@@ -2130,82 +2150,62 @@ def terminate_proc_cleanly(proc):
         pass
 
 
-def request_janitor_reattach(proc=None, timeout=10):
-    """Ask the tab janitor to re-attach idle-detached tabs before a tool call."""
+def reattach_succeeded(status):
+    return (isinstance(status, dict) and status.get("connected") is True
+            and type(status.get("reattached")) is int and not status.get("error")
+            and status.get("failed") == [] and status.get("pending") == [])
+
+
+def request_janitor(target, request_id, operation, timeout=10):
     global chrome_idle_detached
     with backend_lock:
-        target = proc if proc is not None else child
-        j_ready = janitor_ready
-        j_results = janitor_results
-    if target is None or j_ready is None or j_results is None:
-        return None
-    if not j_ready.is_set() or target.poll() is not None:
+        if target is not child or target.poll() is not None:
+            raise RuntimeError("Chrome session ended before dispatch. Inspect the tabs again.")
+        ready = janitor_ready
+        results = janitor_results
+        revision = chrome_revision
+    if ready is None or results is None or not ready.is_set():
         return None
     with janitor_request_lock:
-        while not j_results.empty():
+        while not results.empty():
+            results.get_nowait()
+        check_cancelled(request_id)
+        os.kill(target.pid, signal.SIGHUP if operation == "reattached" else signal.SIGUSR2)
+        deadline = time.monotonic() + timeout
+        while True:
             try:
-                j_results.get_nowait()
+                status = results.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
+                return {"error": "timeout"}
+            if operation in status:
                 break
-        try:
-            os.kill(target.pid, signal.SIGHUP)
-            res = j_results.get(timeout=timeout)
+        if operation == "reattached":
             with backend_lock:
-                if (
-                    isinstance(res, dict)
-                    and not res.get("error")
-                    and not res.get("failed")
-                    and not res.get("pending")
-                ):
+                if target is not child or revision != chrome_revision:
+                    return None
+                if reattach_succeeded(status):
                     chrome_idle_detached = False
-            return res
-        except (OSError, queue.Empty):
-            # Do NOT clear chrome_idle_detached on timeout or signal failure.
-            return None
+        return status
 
 
-def request_janitor_cleanup(proc=None, timeout=10, wait_for_ready=False):
-    """Ask the tab janitor to close this MCP session's owned tabs."""
-    with backend_lock:
-        target = proc if proc is not None else child
-        j_ready = janitor_ready
-        j_results = janitor_results
-    if target is None or j_ready is None or j_results is None:
-        return None
-    if wait_for_ready:
-        j_ready.wait(timeout=2)
-    if not j_ready.is_set() or target.poll() is not None:
-        return None
-    with janitor_request_lock:
-        while not j_results.empty():
-            try:
-                j_results.get_nowait()
-            except queue.Empty:
-                break
-        try:
-            os.kill(target.pid, signal.SIGUSR2)
-            return j_results.get(timeout=timeout)
-        except (OSError, queue.Empty):
-            return None
-
-
-def close_agent_tabs(request_id):
+def close_agent_tabs(proc, request_id):
     """Answer browser_close through the janitor; None means use the stock tool."""
-    status = request_janitor_cleanup()
+    status = request_janitor(proc, request_id, "closed")
     if status is None:
         return None
     if status.get("error"):
-        return None
+        raise RuntimeError("Tab cleanup outcome unknown. Inspect the tabs before repeating browser_close.")
     attempted = status.get("attempted") or []
     closed_ids = status.get("closedIds") or []
+    released_ids = status.get("releasedIds") or []
     failed_ids = status.get("failedIds") or []
     closed = int(status.get("closed", len(closed_ids)))
     is_error = False
-    if failed_ids:
+    if failed_ids or released_ids:
         is_error = True
         text = (
             f"Partial browser_close: closed {len(closed_ids)} of {len(attempted)} tab(s) "
-            f"(closed: {closed_ids}; failed/still open: {failed_ids}). Disconnected."
+            f"(closed: {closed_ids}, failed: {failed_ids}, released without confirming closure: {released_ids}). Disconnected."
         )
     elif not status.get("connected"):
         text = "No browser connection was open in this session, so there was nothing to close."
@@ -2227,10 +2227,14 @@ def close_agent_tabs(request_id):
     })
 
 
-def send_and_wait(proc, gen, request_id, line, timeout=None):
-    event = register_response(gen, request_id)
+def send_and_wait(proc, gen, request_id, line, timeout=None, parent_id=None):
+    event = threading.Event()
     try:
         with child_io_lock:
+            with pending_lock:
+                if request_id in cancelled_requests or parent_id in cancelled_requests:
+                    raise CallCancelledError("MCP request cancelled by client")
+                pending[(gen, request_id)] = [event, None]
             proc.stdin.write(line)
             proc.stdin.flush()
     except Exception:
@@ -2246,7 +2250,10 @@ def _is_successful_tool_response(response_line):
         if not isinstance(parsed, dict) or "error" in parsed:
             return False
         result = parsed.get("result")
-        return isinstance(result, dict) and not result.get("isError")
+        if not isinstance(result, dict) or result.get("isError") or not isinstance(result.get("content"), list):
+            return False
+        return not any(re.search(r"(?m)^### Page\n- No page attached:", item.get("text", ""))
+                       for item in result.get("content", []) if isinstance(item, dict))
     except Exception:
         return False
 
@@ -2304,7 +2311,7 @@ def ensure_backend(fetch_tools=True):
         if j_write is not None:
             os.close(j_write)
             j_write = None
-            threading.Thread(target=read_janitor, args=(j_read, j_ready, j_results), daemon=True).start()
+            threading.Thread(target=read_janitor, args=(j_read, j_ready, j_results, gen), daemon=True).start()
             j_read = None
 
         with backend_lock:
@@ -2459,8 +2466,38 @@ def add_headless_restart_note(response_line):
         return response_line
 
 
+def check_action_text(proc, gen, request_id, revision, expected):
+    with backend_lock:
+        if revision != chrome_revision or not chrome_connected or chrome_idle_detached:
+            return False
+    verify_id = f"__ser_verify_{gen}_{request_id}"
+    line = encode({"jsonrpc": "2.0", "id": verify_id, "method": "tools/call",
+                   "params": {"name": "browser_wait_for", "arguments": {"text": expected, "time": 5}}})
+    try:
+        reply = send_and_wait(proc, gen, verify_id, line, timeout=10, parent_id=request_id)
+    except CallCancelledError:
+        raise
+    except CallTimeoutError:
+        recycle_stuck_backend(proc, gen)
+        return False
+    except (RuntimeError, OSError):
+        return False
+    check_cancelled(request_id)
+    if not _is_successful_tool_response(reply):
+        return False
+    content = json.loads(reply)["result"]["content"]
+    if not content or not isinstance(content[0], dict) or content[0].get("type") != "text":
+        return False
+    text = content[0].get("text", "")
+    confirmation = f"### Result\nWaited for {expected}"
+    if text != confirmation and not text.startswith(confirmation + "\n### "):
+        return False
+    with backend_lock:
+        return revision == chrome_revision and chrome_connected and not chrome_idle_detached and proc is child
+
+
 def handle_tool_call(message, line):
-    global active_calls, last_activity, chrome_connected
+    global active_calls, last_activity, chrome_connected, last_chrome_tabs_section, observed_revision
     req_id = message["id"]
     tool_name = (message.get("params") or {}).get("name")
     with backend_lock:
@@ -2472,6 +2509,8 @@ def handle_tool_call(message, line):
     locked_session = False
     active_gen = None
     proc = None
+    action_id = None
+    reserved = False
     timeout = lock_wait_timeout()
     lock_deadline = time.monotonic() + timeout
     call_timeout = chrome_call_timeout() if chrome else None
@@ -2480,9 +2519,26 @@ def handle_tool_call(message, line):
         if isinstance(wait_args, dict) and isinstance(wait_args.get("time"), (int, float)):
             call_timeout = max(call_timeout, float(wait_args["time"]) + 30.0)
     try:
+        check_cancelled(req_id)
+        if chrome and tool_name == chrome_actions.STATUS_TOOL:
+            key = (message["params"].get("arguments") or {}).get("actionId")
+            status = journal.lookup(key)
+            text = status or "No retained receipt on this profile. This does not establish that the action was not sent."
+            write_line(encode({"jsonrpc": "2.0", "id": req_id, "result": {
+                "content": [{"type": "text", "text": text}], "isError": not status}}))
+            return
+        if chrome:
+            supplied = "actionId" in (message["params"].get("arguments") or {})
+            action_id, expected, message = chrome_actions.prepare(message)
+            if action_id:
+                line = encode(message)
+                previous = journal.lookup(action_id) if supplied else None
+                if previous:
+                    raise ValueError(f"Duplicate actionId, not sent. {previous}")
         if chrome and tool_name == "browser_close":
             with backend_lock:
-                is_running = backend_state == "running" and child is not None and child.poll() is None
+                proc, active_gen = child, backend_gen
+                is_running = backend_state == "running" and proc is not None and proc.poll() is None
             if not is_running:
                 write_line(encode({
                     "jsonrpc": "2.0",
@@ -2495,34 +2551,31 @@ def handle_tool_call(message, line):
                     },
                 }))
                 return
-            acquire_session_lock(lock_deadline, timeout, lock_label())
+            acquire_session_lock(lock_deadline, timeout, lock_label(), req_id)
             locked_session = True
             close_mode = fcntl.LOCK_EX if chrome_serialize_all_enabled() else fcntl.LOCK_SH
-            acquire_flock(lock_file.fileno(), close_mode, lock_label(), deadline=lock_deadline, timeout_total=timeout)
+            acquire_flock(lock_file.fileno(), close_mode, lock_label(), deadline=lock_deadline, timeout_total=timeout, request_id=req_id)
             locked_outer = True
-            reply = close_agent_tabs(req_id)
-            if reply is not None:
-                with backend_lock:
-                    chrome_connected = False
-                    last_chrome_tabs_section = None
-                write_line(reply)
-                return
-            # Fall back to stock browser_close while already holding locks.
-            proc, active_gen = ensure_backend(fetch_tools=True)
-            response = send_and_wait(proc, active_gen, req_id, line, timeout=call_timeout)
+            check_cancelled(req_id)
+            response = close_agent_tabs(proc, req_id)
+            if response is None:
+                response = send_and_wait(proc, active_gen, req_id, line, timeout=call_timeout)
             with backend_lock:
                 chrome_connected = False
                 last_chrome_tabs_section = None
+                if _is_successful_tool_response(response):
+                    observed_revision = chrome_revision
+            check_cancelled(req_id)
             write_line(response)
             return
 
         message, line = sanitize_chrome_call(message, line)
         proc, active_gen = ensure_backend(fetch_tools=True)
         lock_deadline = time.monotonic() + timeout
-        acquire_session_lock(lock_deadline, timeout, lock_label())
+        acquire_session_lock(lock_deadline, timeout, lock_label(), req_id)
         locked_session = True
         if chrome_needs_handshake_lock(message) and handshake_lock_file is not None:
-            acquire_flock(handshake_lock_file.fileno(), fcntl.LOCK_EX, lock_label(), deadline=lock_deadline, timeout_total=timeout)
+            acquire_flock(handshake_lock_file.fileno(), fcntl.LOCK_EX, lock_label(), deadline=lock_deadline, timeout_total=timeout, request_id=req_id)
             locked_handshake = True
             # Establish the extension/tab-group connection quickly under handshake.lock
             # so slow first calls (navigate / run_code) do not block other connecting agents.
@@ -2535,30 +2588,72 @@ def handle_tool_call(message, line):
                     "params": {"name": "browser_tabs", "arguments": {"action": "list"}},
                 })
                 probe_timeout = min(35.0, call_timeout) if call_timeout is not None else 35.0
-                probe_resp = send_and_wait(proc, active_gen, probe_id, probe_line, timeout=probe_timeout)
-                if _is_successful_tool_response(probe_resp):
-                    with backend_lock:
-                        chrome_connected = True
-                    fcntl.flock(handshake_lock_file.fileno(), fcntl.LOCK_UN)
-                    locked_handshake = False
+                probe_resp = send_and_wait(proc, active_gen, probe_id, probe_line, timeout=probe_timeout, parent_id=req_id)
+                check_cancelled(req_id)
+                if not _is_successful_tool_response(probe_resp):
+                    raise RuntimeError("Chrome connection check failed. Action not sent; inspect with browser_tabs list.")
+                with backend_lock:
+                    chrome_connected = True
+                fcntl.flock(handshake_lock_file.fileno(), fcntl.LOCK_UN)
+                locked_handshake = False
         outer_mode, app_pid, app_mode = classify_call(message)
-        acquire_flock(lock_file.fileno(), outer_mode, lock_label(), deadline=lock_deadline, timeout_total=timeout)
+        acquire_flock(lock_file.fileno(), outer_mode, lock_label(), deadline=lock_deadline, timeout_total=timeout, request_id=req_id)
         locked_outer = True
         if app_pid is not None and app_mode is not None:
             app_fd = open_app_lock(app_pid)
-            acquire_flock(app_fd, app_mode, lock_label(app_pid), deadline=lock_deadline, timeout_total=timeout)
+            acquire_flock(app_fd, app_mode, lock_label(app_pid), deadline=lock_deadline, timeout_total=timeout, request_id=req_id)
+        check_cancelled(req_id)
         if proc.poll() is not None:
+            if chrome:
+                raise RuntimeError("Chrome session ended before dispatch. Action not sent; inspect the tabs again.")
             proc, active_gen = ensure_backend(fetch_tools=True)
         if chrome:
             with backend_lock:
                 needs_reattach = chrome_idle_detached
             if needs_reattach:
-                request_janitor_reattach(proc=proc)
+                status = request_janitor(proc, req_id, "reattached")
+                check_cancelled(req_id)
+                if not reattach_succeeded(status):
+                    raise RuntimeError("Chrome could not reattach the intended tab. Action not sent; "
+                                       "dismiss any popup and inspect the tabs again before acting.")
+            arguments = message["params"].get("arguments") or {}
+            observes = tool_name in ("browser_snapshot", "browser_take_screenshot") or (
+                tool_name == "browser_tabs" and arguments.get("action") == "list")
+            with backend_lock:
+                revision = chrome_revision
+                if not observes and revision != observed_revision:
+                    raise RuntimeError("Chrome's tab attachment changed. Action not sent; use browser_tabs list "
+                                       "or browser_snapshot and confirm the target before acting.")
+            if action_id:
+                if expected and not _backend_supports_tool("browser_wait_for", proc=proc, gen=active_gen):
+                    raise ValueError("Text verification unavailable. Action not sent.")
+                check_cancelled(req_id)
+                reserved = journal.reserve(action_id, tool_name)
+                if not reserved:
+                    raise ValueError(f"Duplicate actionId, not sent. {journal.lookup(action_id)}")
+                with backend_lock:
+                    if revision != chrome_revision or chrome_idle_detached or proc is not child:
+                        raise RuntimeError("Tab changed while preparing the action. Not sent; inspect again.")
         maybe_enable_electron_ax(message, app_pid)
         response = send_and_wait(proc, active_gen, req_id, line, timeout=call_timeout)
-        if chrome and _is_successful_tool_response(response):
+        successful = chrome and _is_successful_tool_response(response)
+        if successful:
             with backend_lock:
-                chrome_connected = True
+                if revision != chrome_revision or proc is not child:
+                    successful = False
+                else:
+                    chrome_connected = True
+                    if observes:
+                        observed_revision = revision
+        if action_id:
+            state = "unconfirmed"
+            if successful:
+                state = "returned"
+                if expected:
+                    observed = check_action_text(proc, active_gen, req_id, revision, expected)
+                    state = "text_observed" if observed else "text_unconfirmed"
+                journal.finish(action_id, state)
+            response = encode(chrome_actions.annotate(json.loads(response), action_id, state))
         record_snapshot_pid(message, response, app_pid)
         maybe_enable_sparse_ax_after_inspect(message, response, app_pid)
         response = maybe_helper_background_fallback(message, response, app_pid)
@@ -2571,33 +2666,27 @@ def handle_tool_call(message, line):
             response = add_headless_restart_note(response)
         if native:
             response = native_text_first(response)
+        check_cancelled(req_id)
         write_line(response)
     except CallCancelledError:
         pass  # MCP sends no reply for a cancelled request; the backend and its tabs stay as they are.
-    except CallTimeoutError as exc:
-        if chrome:
-            recycle_stuck_backend(proc, active_gen)
-        write_line(encode({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "isError": True,
-                "content": [{
-                    "type": "text",
-                    "text": (
-                        f"MCP backend error: {exc} (browser session recycled so subsequent calls are not blocked; "
-                        "retry with shorter per-step timeouts such as {timeout: 8000} or skip the stuck frame)."
-                    ),
-                }],
-            },
-        }))
     except Exception as exc:
+        with pending_lock:
+            if req_id in cancelled_requests:
+                return
+        if chrome and isinstance(exc, CallTimeoutError):
+            recycle_stuck_backend(proc, active_gen)
+        text = f"MCP backend error: {exc}"
+        if isinstance(exc, CallTimeoutError) and chrome:
+            text += " Browser session recycled."
+        if reserved:
+            text += f" [action {action_id}] Outcome unconfirmed. Inspect the site before repeating."
         write_line(encode({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
                 "isError": True,
-                "content": [{"type": "text", "text": f"MCP backend error: {exc}"}],
+                "content": [{"type": "text", "text": text}],
             },
         }))
     finally:
@@ -2606,6 +2695,7 @@ def handle_tool_call(message, line):
                 pending.pop((active_gen, req_id), None)
         with pending_lock:
             cancelled_requests.discard(req_id)
+            tool_requests.discard(req_id)
         if app_fd is not None:
             try:
                 fcntl.flock(app_fd, fcntl.LOCK_UN)
@@ -2702,6 +2792,7 @@ cache_root = (
     or os.path.expanduser("~/.config/mac-control-lanes/mcp-cache")
 )
 safe_lock = re.sub(r"[^A-Za-z0-9._-]+", "-", lock_name).strip("-") or "lane"
+journal = chrome_actions.Journal(lock_name) if chrome else None
 cache_path = os.path.join(cache_root, f"{safe_lock}-{mode_tag}.json")
 current_fingerprint = compute_fingerprint()
 cache = load_cache()
@@ -2729,6 +2820,8 @@ shutting_down = False
 eof_deadline = None
 chrome_connected = False
 chrome_idle_detached = False
+chrome_revision = 0
+observed_revision = 0
 last_chrome_tabs_section = None
 
 backend_lock = threading.RLock()
@@ -2736,6 +2829,7 @@ backend_cond = threading.Condition(backend_lock)
 session_call_lock = threading.Lock()
 child_io_lock = threading.Lock()
 pending = {}
+tool_requests = set()
 cancelled_requests = set()
 pending_lock = threading.Lock()
 output_lock = threading.Lock()
@@ -2864,6 +2958,12 @@ try:
                 if expired_reply is not None:
                     write_line(expired_reply)
                     continue
+            with pending_lock:
+                duplicate = req_id in tool_requests
+                tool_requests.add(req_id)
+            if duplicate:
+                write_line(jsonrpc_error(req_id, -32600, "Duplicate active tool request ID"))
+                continue
             spawn_worker(handle_tool_call, message, line)
             continue
 
@@ -2876,11 +2976,15 @@ try:
             cancel_id = cancel_params.get("requestId") if isinstance(cancel_params, dict) else None
             if isinstance(cancel_id, (str, int)) and not isinstance(cancel_id, bool):
                 with pending_lock:
+                    if cancel_id in tool_requests:
+                        cancelled_requests.add(cancel_id)
                     for (_, p_id), waiter in list(pending.items()):
                         if p_id == cancel_id:
-                            # Free this session for its next call; the backend still gets the cancel below.
                             cancelled_requests.add(cancel_id)
                             waiter[0].set()
+                            break
+                    else:
+                        continue
 
         # Notifications or replies to server-initiated requests: forward only if backend is running.
         with backend_lock:
@@ -2917,6 +3021,8 @@ finally:
             shutting_down = True
             backend_cond.notify_all()
     stop_backend(for_idle=False)
+    if journal is not None:
+        journal.close()
     if handshake_lock_file is not None:
         handshake_lock_file.close()
     lock_file.close()
