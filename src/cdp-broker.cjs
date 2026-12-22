@@ -1724,6 +1724,9 @@ async function runDaemon() {
     exitOnChromeClose: true,
   });
   await broker.start();
+  // The requesting client may have timed out before our state file appeared.
+  // Creating the first session cancels this timer.
+  broker._scheduleIdleExit();
 
   const shutdown = () => {
     void broker.stop().finally(() => process.exit(0));

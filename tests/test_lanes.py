@@ -653,6 +653,18 @@ class LanesTest(unittest.TestCase):
         self.assertIn("WARN Lanes Helper not installed", result.stdout)
         self.assertIn("manual approval", result.stdout)
 
+    def test_autoupdate_runs_at_background_priority(self):
+        import install
+        import plistlib
+
+        plist = self.home / "update.plist"
+        with patch.object(install, "LAUNCHD_PLIST", plist), patch.object(install.subprocess, "run"):
+            install.install_launchd_agent()
+        job = plistlib.loads(plist.read_bytes())
+        self.assertEqual(job["ProcessType"], "Background")
+        self.assertTrue(job["LowPriorityIO"])
+        self.assertEqual(job["StartInterval"], 21600)
+
     def test_update_lock_excludes_second_process(self):
         git = self.home / "git"
         git.write_text('#!/bin/sh\ncase " $* " in *" clone "*) echo entered; read -r gate;; esac\nexit 1\n')

@@ -10,7 +10,7 @@ struct ScreenshotOCR: Sendable {
 
     private static let maxItems = 32
     private static let maxLabelBytes = 128
-    private static let unavailable = Self(metadata: .object(["status": .string("unavailable")]), compactText: "OCR unavailable")
+    static let unavailable = Self(metadata: .object(["status": .string("unavailable")]), compactText: "OCR unavailable")
 
     static func recognize(_ image: ImagePayload) async throws -> Self {
         try Task.checkCancellation()
@@ -88,5 +88,75 @@ struct ScreenshotOCR: Sendable {
             "status": .string("ok"), "space": .string("image"), "origin": .string("topLeft"),
             "items": .array(items), "truncated": .bool(truncated)
         ]), compactText: ([title] + summary).joined(separator: "\n"))
+    }
+}
+
+/// Match only trusted, freshly captured pixels in one observation session.
+struct OCRImageKey: Hashable, Sendable {
+    let session: UUID
+    let epoch: UInt64
+    let digest: String
+    let width: Int
+    let height: Int
+
+    init(session: UUID, epoch: UInt64, image: ImagePayload) {
+        self.session = session
+        self.epoch = epoch
+        digest = image.sha256.count == 64 && image.dataBase64 != nil ? image.sha256 : UUID().uuidString
+        width = image.width
+        height = image.height
+    }
+}
+
+/// Bound Vision work before decoding pixels. OCR is optional, so excess requests
+/// still receive the normal observation without queuing more screenshots.
+actor ScreenshotOCRPool {
+    static let shared = ScreenshotOCRPool()
+    private struct Job {
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<ScreenshotOCR, Error>]
+    }
+    private var jobs: [OCRImageKey: Job] = [:]
+    private let recognize: @Sendable (ImagePayload) async throws -> ScreenshotOCR
+
+    init(recognize: @escaping @Sendable (ImagePayload) async throws -> ScreenshotOCR = ScreenshotOCR.recognize) {
+        self.recognize = recognize
+    }
+
+    func read(_ image: ImagePayload, key: OCRImageKey) async throws -> ScreenshotOCR {
+        try Task.checkCancellation()
+        let id = UUID()
+        let result: ScreenshotOCR = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if let job = jobs[key] {
+                    guard !job.task.isCancelled, job.waiters.count < 8 else {
+                        return continuation.resume(returning: .unavailable)
+                    }
+                    jobs[key]?.waiters[id] = continuation
+                    return
+                }
+                guard jobs.count < 2 else { return continuation.resume(returning: .unavailable) }
+                let task = Task {
+                    let outcome: Result<ScreenshotOCR, Error>
+                    do { outcome = .success(try await recognize(image)) }
+                    catch { outcome = .failure(error) }
+                    if let job = jobs.removeValue(forKey: key) {
+                        for waiter in job.waiters.values { waiter.resume(with: outcome) }
+                    }
+                }
+                jobs[key] = Job(task: task, waiters: [id: continuation])
+            }
+        } onCancel: {
+            Task { await self.cancel(key, id) }
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    private func cancel(_ key: OCRImageKey, _ id: UUID) {
+        guard let waiter = jobs[key]?.waiters.removeValue(forKey: id) else { return }
+        waiter.resume(throwing: CancellationError())
+        // Keep the slot until Vision actually exits, even if cancellation is slow.
+        if jobs[key]?.waiters.isEmpty == true { jobs[key]?.task.cancel() }
     }
 }

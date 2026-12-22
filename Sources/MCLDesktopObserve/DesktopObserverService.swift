@@ -81,6 +81,8 @@ public actor DesktopObserverService: DesktopObserverProtocol {
     private var resolver = WindowResolver()
     private let sessionEpoch = Atomic<UInt64>(0)
     private var resolverEpoch: UInt64 = 0
+    private let ocrSession = UUID()
+    private var lastOCR: (key: OCRImageKey, hints: ScreenshotOCR)?
     private struct ViewKey: Hashable {
         let receipt: String
         let target: String
@@ -164,6 +166,7 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         let epoch = sessionEpoch.load(ordering: .relaxed)
         if resolverEpoch != epoch {
             evidences.values.forEach { $0.lease.revoke() }; evidences.removeAll(); evidenceOrder.removeAll(); published.removeAll()
+            lastOCR = nil
             resolver = WindowResolver(); deliveredViews = ObservationLRU(capacity: 64); resolverEpoch = epoch
         }
         try Self.requireActive(state)
@@ -310,9 +313,18 @@ public actor DesktopObserverService: DesktopObserverProtocol {
                 try revalidate()
                 if ocr, let image {
                     try check()
-                    hints = try await ScreenshotOCR.recognize(image)
+                    let key = OCRImageKey(session: ocrSession, epoch: epoch, image: image)
+                    if let lastOCR, lastOCR.key == key {
+                        hints = lastOCR.hints
+                    } else {
+                        hints = try await ScreenshotOCRPool.shared.read(image, key: key)
+                    }
                     try check()
                     try revalidate()
+                    // Retain only the latest successful hints, never screenshot bytes.
+                    if let hints, hints.metadata["status"] == .string("ok"), resolverEpoch == epoch {
+                        lastOCR = (key, hints)
+                    }
                 }
             }
         }

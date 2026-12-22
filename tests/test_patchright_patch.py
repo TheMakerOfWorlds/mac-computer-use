@@ -88,6 +88,36 @@ class DetachedPageResponsePatchTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.patcher.patch_response(self.bundle)
 
+    def test_bounded_network_history_uses_stable_numbers(self):
+        script = """
+const assert = require("node:assert/strict");
+const tab = new class {
+  _requests = new Map();
+  _requestNumber = 0;
+  _requestBytes = 0;
+""" + self.patcher.REQUEST_HISTORY + """
+};
+const make = (id, size = 0) => ({ id, url: () => "url", postDataBuffer: () => ({byteLength: size}) });
+for (let i = 1; i <= 50000; i++)
+  tab._rememberRequest(make(i));
+assert.equal(tab._requests.size, 512);
+assert.equal(tab._requests.get(1), undefined);
+assert.equal(tab._requests.get(50000).request.id, 50000);
+tab._rememberRequest(make(50001, 9000000));
+assert.equal(tab._requests.size, 512);
+assert.equal(tab._requests.get(50001), undefined);
+tab._rememberRequest(make(50002, 5000000));
+tab._rememberRequest(make(50003, 5000000));
+assert.equal(tab._requests.size, 1);
+assert.equal(tab._requests.get(50003).request.id, 50003);
+assert.equal(tab._requestBytes, 5000006);
+tab._resetRequests();
+assert.equal(tab._requestBytes, 0);
+tab._rememberRequest(make(50004));
+assert.equal(tab._requests.get(50004).request.id, 50004);
+"""
+        subprocess.run([self.node, "-e", script], check=True)
+
     def test_patch_bundle_applies_to_installed_core_bundle_copy(self):
         installed = Path.home() / ".local/share/mac-control-lanes/deps/node_modules/patchright-core/lib/coreBundle.js"
         if not installed.is_file():
@@ -99,6 +129,11 @@ class DetachedPageResponsePatchTest(unittest.TestCase):
         self.assertFalse(self.patcher.patch_bundle(copy))
         text = copy.read_text()
         self.assertIn("globalThis.__mclCreateBrowser", text)
+        self.assertIn("const request2 = allRequests.get(params2.index)?.request;", text)
+        self.assertIn("for (const [index, { request: request2 }] of allRequests)", text)
+        self.assertEqual(text.count("this._rememberRequest(request2);"), 2)
+        self.assertIn('if (entry.type !== "download-start" && entry.type !== "download-finish")', text)
+        subprocess.run([self.node, "--check", str(copy)], check=True)
         self.assertIn("DETACHED_PAGE_MESSAGE", text)
         self.assertEqual(text.count('!/^(?:chrome-extension|chrome|devtools):/i.test(element.src || "")'), 1)
         self.assertEqual(text.count('frame.parentFrame() && !frame.url() ? [] : frame.webmcp.tools('), 1)

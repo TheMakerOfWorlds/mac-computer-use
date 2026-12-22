@@ -262,7 +262,9 @@ client_init_params = None
 client_initialized = False
 served_signature = None    # tool names the client was given while not online
 pending = {}               # client request id -> (method, tool name), forwarded to the remote
-queued_calls = {}
+MAX_CALLS = 32
+queued_calls = {}  # Ordered by arrival, drained by one worker even on a slow SSH handshake.
+dispatching = False
 shutting_down = False
 cache = load_cache()
 next_id = 0
@@ -299,9 +301,14 @@ class Connection:
             stderr=subprocess.PIPE,
         )
         self.stderr_thread = threading.Thread(target=self.read_stderr, daemon=True)
-        self.stderr_thread.start()
-        threading.Thread(target=self.read_stdout, daemon=True).start()
-        threading.Thread(target=self.watchdog, daemon=True).start()
+        try:
+            self.stderr_thread.start()
+            threading.Thread(target=self.read_stdout, daemon=True).start()
+            threading.Thread(target=self.watchdog, daemon=True).start()
+        except RuntimeError:
+            self.kill()
+            self.proc.wait()
+            raise
         params = copy.deepcopy(client_init_params) if client_init_params else {
             "protocolVersion": "2025-06-18",
             "capabilities": {},
@@ -437,14 +444,8 @@ def on_remote_tools(connection, message):
             notify = stale and client_initialized
         state = "online"
         changed.notify_all()
-        if connection.refresh_only and not pending:
-            # Background cache refresh done and nothing else needs this lane: close it so idle
-            # sessions hold no SSH connection or remote process.
-            conn = None
-            state = "offline"
-            changed.notify_all()
-            connection.close()
-            connection.kill()
+        close_unused_refresh()
+        if conn is not connection:
             return
     log("connected")
     if notify:
@@ -509,25 +510,37 @@ def on_remote_lost(connection):
 
 def start_connect():
     """Start a connection attempt; call with the lock held."""
-    global state, conn
+    global state, conn, last_failure, last_reason
     if state != "offline":
         return
-    conn = Connection()
+    try:
+        conn = Connection()
+    except (OSError, RuntimeError) as exc:
+        last_failure = time.monotonic()
+        last_reason = f"offline: SSH launcher unavailable ({type(exc).__name__})"
+        changed.notify_all()
+        return
     state = "connecting"
     changed.notify_all()
 
 
-def wait_online(timeout, retry=True):
+def wait_online(timeout, retry=True, for_calls=False):
     deadline = time.monotonic() + timeout
     with lock:
-        if conn is not None:
-            conn.refresh_only = False   # a real request is waiting on this connection
+        if for_calls and (shutting_down or not queued_calls):
+            return False
+        if not for_calls and conn is not None:
+            conn.refresh_only = False
         if state == "offline":
             if retry and time.monotonic() - last_failure >= RETRY_AFTER:
                 start_connect()
+                if conn is not None and for_calls:
+                    conn.refresh_only = True  # Keep the connection only after dispatch.
             else:
                 return False
         while state == "connecting":
+            if for_calls and (shutting_down or not queued_calls):
+                return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -653,19 +666,35 @@ def handle_tools_list(message, line):
     to_client({"jsonrpc": "2.0", "id": message.get("id"), "result": result})
 
 
-def handle_call(message, line):
-    tool_name = (message.get("params") or {}).get("name")
-    message_id = message["id"]
-    online = wait_online(CONNECT_WAIT + 2)
-    with lock:
-        if queued_calls.get(message_id) is not message:
-            return
-        del queued_calls[message_id]
-        attempted = online and state == "online" and conn is not None
-        if attempted:
-            if forward(message, line):
+def close_unused_refresh():
+    """Cancellation can race the last handshake reply. Called with the lock held."""
+    global conn, state
+    if state == "online" and conn and conn.refresh_only and not pending and not queued_calls:
+        finished, conn = conn, None
+        state = "offline"
+        changed.notify_all()
+        finished.close()
+        finished.kill()
+
+
+def dispatch_calls():
+    global dispatching
+    while True:
+        with lock:
+            if not queued_calls or shutting_down:
+                dispatching = False
                 return
-    to_client(offline_reply(message_id, "tools/call", tool_name, uncertain=attempted))
+            message_id = next(iter(queued_calls))
+            message, line = queued_calls[message_id]
+            online = wait_online(CONNECT_WAIT + 2, for_calls=True)
+            # The condition wait releases the lock. An ID can be cancelled and reused.
+            if shutting_down or queued_calls.get(message_id, (None,))[0] is not message:
+                continue
+            del queued_calls[message_id]
+            attempted = online and state == "online" and conn is not None
+            if attempted and forward(message, line):
+                continue
+        to_client(offline_reply(message_id, "tools/call", message["params"]["name"], uncertain=attempted))
 
 
 EMPTY_LISTS = {
@@ -696,8 +725,17 @@ try:
                 if message_id in queued_calls or message_id in pending:
                     to_client(jsonrpc_error(message_id, -32600, "Duplicate active tool request ID"))
                     continue
-                queued_calls[message_id] = message
-            threading.Thread(target=handle_call, args=(message, line), daemon=True).start()
+                if len(queued_calls) + len(pending) >= MAX_CALLS:
+                    to_client(jsonrpc_error(message_id, -32000, "Lane busy. Request not dispatched."))
+                    continue
+                queued_calls[message_id] = (message, line)
+                if not dispatching:
+                    try:
+                        threading.Thread(target=dispatch_calls, daemon=True).start()
+                        dispatching = True
+                    except RuntimeError:
+                        del queued_calls[message_id]
+                        to_client(jsonrpc_error(message_id, -32000, "Lane busy. Request not dispatched."))
         else:
             with lock:
                 if method == "notifications/cancelled":
@@ -706,6 +744,8 @@ try:
                     if not isinstance(cancel_id, (str, int)) or isinstance(cancel_id, bool):
                         continue
                     if queued_calls.pop(cancel_id, None) is not None:
+                        changed.notify_all()
+                        close_unused_refresh()
                         continue
                     if pending.pop(cancel_id, None) is None:
                         continue
@@ -726,6 +766,8 @@ except KeyboardInterrupt:
 finally:
     with lock:
         shutting_down = True
+        queued_calls.clear()
+        changed.notify_all()
         current = conn
         was_online = state == "online"
     if current is not None:

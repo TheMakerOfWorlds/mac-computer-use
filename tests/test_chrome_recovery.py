@@ -49,14 +49,22 @@ def cleanup(signum, frame):
 
 signal.signal(signal.SIGHUP, reattach)
 signal.signal(signal.SIGUSR2, cleanup)
+with (home / 'starts').open('a') as log:
+    print(os.getpid(), file=log)
 signal_status(ready=True)
 for line in sys.stdin:
     request = json.loads(line)
     if 'id' not in request:
+        if request.get('method') == 'notifications/cancelled':
+            (home / 'cancelled').write_text(str(request['params']['requestId']))
         continue
     method = request.get('method')
     if method == 'initialize':
         result = {'protocolVersion':'2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}}
+        if (home / 'supports-resources').exists():
+            result['capabilities']['resources'] = {}
+    elif method == 'resources/list':
+        result = {'resources': [{'uri': 'fixture://example'}]}
     elif method == 'tools/list':
         names = ['browser_tabs','browser_click','browser_snapshot']
         if not (home / 'no-wait-tool').exists():
@@ -70,6 +78,8 @@ for line in sys.stdin:
         name = params['name']
         with (home / 'log').open('a') as log:
             print(json.dumps(params),file=log)
+        if (home / ('hang-' + name)).exists():
+            continue
         if name == 'browser_tabs' and (home / 'fail-probe').exists():
             result = {'isError':True,'content':[]}
         elif name == 'browser_wait_for':
@@ -142,6 +152,106 @@ class ChromeRecoveryTest(unittest.TestCase):
         client.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": number}})
         client.send({"jsonrpc": "2.0", "id": 900 + number, "method": "ping"})
         self.assertIn("result", client.wait_id(900 + number))
+
+    def test_discovery_only_worker_stops_and_real_session_survives(self):
+        self.env["AGENT_CHROME_DISCOVERY_IDLE_TIMEOUT"] = ".35"
+        client = self.connect()
+        starts = self.home / "starts"
+        pid = int(starts.read_text().strip())
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(.05)
+        else:
+            self.fail("discovery backend did not retire")
+        for c in [client, self.connect()]:
+            for idx, (method, key) in enumerate([("resources/list", "resources"),
+                    ("resources/templates/list", "resourceTemplates"), ("prompts/list", "prompts")], 3):
+                c.send({"jsonrpc": "2.0", "id": idx, "method": method})
+                self.assertEqual(c.wait_id(idx)["result"], {key: []})
+        self.assertEqual(len(starts.read_text().splitlines()), 1)
+        self.send(client, 6, target="delay")
+        deadline = time.monotonic() + 5
+        while len(self.log()) < 2 and time.monotonic() < deadline:
+            time.sleep(.02)
+        time.sleep(.55)
+        (self.home / "resume").touch()
+        self.assertFalse(client.wait_id(6)["result"].get("isError"))
+        time.sleep(.55)
+        self.call(client, 7, "browser_snapshot")
+        self.assertEqual(len(starts.read_text().splitlines()), 2)
+
+    def test_only_confirmed_close_releases_a_used_worker(self):
+        self.env["AGENT_CHROME_DISCOVERY_IDLE_TIMEOUT"] = ".35"
+        client = self.connect()
+        self.call(client, 3, "browser_snapshot")
+        release = self.home / "release"
+        release.touch()
+        self.assertTrue(self.call(client, 4, "browser_close")["isError"])
+        time.sleep(.55)
+        self.call(client, 5, "browser_snapshot")
+        release.unlink()
+        self.assertFalse(self.call(client, 6, "browser_close").get("isError"))
+        pid = int((self.home / "starts").read_text().strip())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(.05)
+        self.fail("explicitly closed backend was not released")
+
+    def test_forwards_advertised_or_paged_discovery(self):
+        (self.home / "supports-resources").touch()
+        c = self.connect()
+        for idx, params in [(3, {}), (4, {"cursor": "next"})]:
+            c.send({"jsonrpc": "2.0", "id": idx, "method": "resources/list", "params": params})
+            self.assertEqual(c.wait_id(idx)["result"]["resources"][0]["uri"], "fixture://example")
+
+    def test_cancel_internal_wait_releases_session_and_forwards_child_id(self):
+        for name, prefix in [("browser_tabs", "__ser_connect_"), ("browser_wait_for", "__ser_verify_")]:
+            blocked = self.home / ("hang-" + name)
+            blocked.touch()
+            c = self.connect(name)
+            self.send(c, 3, expectText="Order confirmed")
+            deadline = time.monotonic() + 6
+            while not any(x["name"] == name for x in self.log()) and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(any(x["name"] == name for x in self.log()))
+            self.cancel(c, 3)
+            blocked.unlink()
+            self.assertFalse(self.call(c, 4, "browser_snapshot").get("isError"))
+            self.assertTrue((self.home / "cancelled").read_text().startswith(prefix))
+            self.assertIsNone(c.wait_id(3, timeout=.1))
+            c.close()
+            (self.home / "log").unlink()
+
+    def test_burst_has_bounded_admission_and_ping_remains_responsive(self):
+        client = self.connect()
+        for idx in range(3, 43):
+            self.send(client, idx, target="delay")
+        client.send({"jsonrpc": "2.0", "id": 50, "method": "ping"})
+        self.assertIn("result", client.wait_id(50))
+        for idx in range(35, 43):
+            self.assertIn("not dispatched", client.wait_id(idx)["error"]["message"])
+        for idx in range(3, 35):
+            self.cancel(client, idx)
+        (self.home / "resume").touch()
+        # A ping confirms cancellation was accepted, not that every worker has exited.
+        for idx in range(51, 61):
+            self.send(client, idx, "browser_snapshot")
+            reply = client.wait_id(idx, timeout=4)
+            if "result" in reply:
+                self.assertFalse(reply["result"].get("isError"))
+                break
+            self.assertIn("not dispatched", reply["error"]["message"])
+            time.sleep(.05)
+        else:
+            self.fail("no worker slot released after cancellation")
 
     def test_cancel_while_queued_and_ignore_late_response(self):
         client = self.connect()

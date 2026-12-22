@@ -163,9 +163,21 @@ os.set_inheritable(lock, True)
 os.execvp(sys.argv[2], sys.argv[2:])
 `;
 
-async function ensureBrokerRunning(userDataDir) {
+// One readiness check and launcher per local profile, even when several
+// sessions arrive together. The kernel lock still handles other processes.
+const startingBrokers = new Map();
+function ensureBrokerRunning(userDataDir) {
   const canonicalDir = canonicalUserDataDir(userDataDir);
   const statePath = getBrokerStatePath(canonicalDir);
+  const key = JSON.stringify([canonicalDir, statePath]);
+  if (!startingBrokers.has(key)) {
+    const ready = startBroker(canonicalDir, statePath).finally(() => startingBrokers.delete(key));
+    startingBrokers.set(key, ready);
+  }
+  return startingBrokers.get(key);
+}
+
+async function startBroker(canonicalDir, statePath) {
   const existing = readTrustedState(statePath, canonicalDir);
   if (existing && await checkBrokerAlive(existing, canonicalDir))
     return existing;

@@ -1080,6 +1080,10 @@ def install_launchd_agent():
         "ProgramArguments": ["/bin/sh", str(CURRENT / "update.sh")],
         "RunAtLoad": True,
         "StartInterval": 21600,
+        # Staging a release runs tests and may compile native helpers. Give
+        # interactive work priority without changing the agents' own launchers.
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
         "EnvironmentVariables": {
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },

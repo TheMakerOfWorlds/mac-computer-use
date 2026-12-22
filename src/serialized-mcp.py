@@ -16,7 +16,8 @@ calls never wait on other sessions, and an idle browser stops like Peekaboo's ba
 --peekaboo is the unified native Peekaboo lane (background by default, full
 foreground/clipboard capability when explicitly requested).
 
-Nothing is ever closed automatically on Chrome lanes. Chrome lanes only:
+Chrome workers used only for discovery stop after AGENT_CHROME_DISCOVERY_IDLE_TIMEOUT
+seconds (default 30). Chrome tabs are never closed automatically. Chrome lanes:
   - tell agents to close tabs they no longer use;
   - make browser_close close every tab the agent's session opened (and its
     now-empty window), then disconnect;
@@ -46,24 +47,18 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-import chrome_actions
-
-try:
-    import helper_client
-except Exception:
-    helper_client = None
-
-try:
-    import wait_for_user as wait_for_user_mod
-except Exception:
-    wait_for_user_mod = None
-
 PROFILE_AUTH_TOOL_NAME = "chrome_profile_auth_status"
 WAIT_FOR_USER_TOOL_NAME = "wait_for_user"
 PROFILE_AUTH_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chrome-profile-auth.py")
 DEFAULT_REPO = "TheMakerOfWorlds/mac-computer-use"
 CACHE_VERSION = 2
 DEFAULT_PEEKABOO_IDLE_TIMEOUT = 600.0
+MAX_WORKERS = 32
+DISCOVERY_LISTS = {
+    "resources/list": ("resources", "resources"),
+    "resources/templates/list": ("resources", "resourceTemplates"),
+    "prompts/list": ("prompts", "prompts"),
+}
 DEFAULT_LOCK_WAIT_TIMEOUT = 30.0
 DEFAULT_CHROME_CALL_TIMEOUT = 0.0  # no cap unless AGENT_CHROME_CALL_TIMEOUT is set
 CHROME_HIDDEN_TOOLS = frozenset((
@@ -1114,20 +1109,45 @@ def check_cancelled(request_id):
             raise CallCancelledError("MCP request cancelled by client")
 
 
+def wake_next_session_waiter():
+    # pending_lock protects both the FIFO and cancellation registration.
+    if session_waiters and not session_busy:
+        next(iter(session_waiters.values())).set()
+
+
 def acquire_session_lock(deadline, timeout_total, label, request_id):
-    while True:
-        check_cancelled(request_id)
-        eff_deadline = _effective_deadline(deadline)
-        now = time.monotonic()
-        if shutting_down:
-            raise RuntimeError("serializer is shutting down")
-        rem = eff_deadline - now
-        if rem <= 0:
-            raise LockTimeoutError(
-                f"{label} busy with another call in this session, retrying timed out after {timeout_total:.1f}s"
-            )
-        if session_call_lock.acquire(timeout=min(0.1, rem)):
-            return
+    global session_busy
+    ready = threading.Event()
+    with pending_lock:
+        session_waiters[request_id] = ready
+    try:
+        while True:
+            remaining = _effective_deadline(deadline) - time.monotonic()
+            with pending_lock:
+                if request_id in cancelled_requests:
+                    raise CallCancelledError("MCP request cancelled by client")
+                if shutting_down:
+                    raise RuntimeError("serializer is shutting down")
+                if remaining <= 0:
+                    raise LockTimeoutError(
+                        f"{label} busy with another call in this session, retrying timed out after {timeout_total:.1f}s"
+                    )
+                if not session_busy and next(iter(session_waiters)) == request_id:
+                    session_busy = True
+                    return
+                ready.clear()
+            ready.wait(min(remaining, threading.TIMEOUT_MAX))
+    finally:
+        with pending_lock:
+            session_waiters.pop(request_id, None)
+            wake_next_session_waiter()
+
+
+def release_session_lock():
+    global session_busy
+    with pending_lock:
+        session_busy = False
+        wake_next_session_waiter()
 
 
 def acquire_flock(fd, mode, label, deadline=None, timeout_total=None, request_id=None):
@@ -1200,20 +1220,22 @@ def sanitize_chrome_call(message, line):
     return message, line
 
 
-def _backend_supports_tool(tool_name, proc=None, gen=None):
+def _backend_supports_tool(tool_name, proc=None, gen=None, parent_id=None):
     global live_tools_result
     with backend_lock:
         tools_obj = live_tools_result if isinstance(live_tools_result, dict) else (cache.get("tools") if isinstance(cache, dict) else None)
     if not isinstance(tools_obj, dict) and proc is not None and gen is not None:
         try:
-            tools_id = f"__ser_tools_{gen}_probe"
+            tools_id = f"__ser_tools_{gen}_probe_{time.monotonic_ns()}"
             tools_line = encode({"jsonrpc": "2.0", "id": tools_id, "method": "tools/list", "params": {}})
-            tools_raw = send_and_wait(proc, gen, tools_id, tools_line, timeout=5.0)
+            tools_raw = send_and_wait(proc, gen, tools_id, tools_line, timeout=5.0, parent_id=parent_id)
             tools_msg = json.loads(tools_raw)
             if isinstance(tools_msg.get("result"), dict):
                 tools_obj = tools_msg["result"]
                 with backend_lock:
                     live_tools_result = tools_obj
+        except CallCancelledError:
+            raise
         except Exception:
             tools_obj = None
     if not isinstance(tools_obj, dict):
@@ -1542,9 +1564,9 @@ def validate_incoming_message(raw_line):
                 return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: tools/call requires a string name")
             if "arguments" in params and params["arguments"] is not None and not isinstance(params["arguments"], dict):
                 return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: tools/call arguments must be an object")
-        elif method == "ping":
+        elif method == "ping" or method in DISCOVERY_LISTS:
             if params is not None and not isinstance(params, dict):
-                return None, jsonrpc_error(req_id if has_id else None, -32602, "Invalid params: ping params must be an object")
+                return None, jsonrpc_error(req_id if has_id else None, -32602, f"Invalid params: {method} params must be an object")
     else:
         if not has_id or ("result" not in message and "error" not in message):
             return None, jsonrpc_error(req_id if has_id else None, -32600, "Invalid Request: missing method or response fields")
@@ -1940,19 +1962,19 @@ def profile_auth_response(request_id, arguments):
     )
 
 
-def wait_for_response(gen, request_id, event, proc, timeout=None):
+def wait_for_response(gen, request_id, event, proc, timeout=None, parent_id=None):
     deadline = (time.monotonic() + timeout) if timeout is not None else None
     key = (gen, request_id)
     while True:
         with pending_lock:
-            if request_id in cancelled_requests:
+            if request_id in cancelled_requests or parent_id in cancelled_requests:
                 cancelled_requests.discard(request_id)
                 pending.pop(key, None)
                 raise CallCancelledError("MCP request cancelled by client")
         if event.wait(0.2):
             break
         with backend_lock:
-            is_retired = gen in retired_gens
+            is_retired = child is not proc
         if proc.poll() is not None or is_retired:
             with pending_lock:
                 entry = pending.pop(key, None)
@@ -1964,7 +1986,7 @@ def wait_for_response(gen, request_id, event, proc, timeout=None):
                 pending.pop(key, None)
             raise CallTimeoutError(f"Timed out waiting for MCP child response after {timeout:.1f}s")
     with pending_lock:
-        if request_id in cancelled_requests:
+        if request_id in cancelled_requests or parent_id in cancelled_requests:
             cancelled_requests.discard(request_id)
             pending.pop(key, None)
             raise CallCancelledError("MCP request cancelled by client")
@@ -1977,8 +1999,6 @@ def wait_for_response(gen, request_id, event, proc, timeout=None):
 def recycle_stuck_backend(proc, gen):
     """Retire and asynchronously reap a hung backend so future calls cleanly reconnect."""
     with backend_lock:
-        if gen is not None:
-            retired_gens.add(gen)
         if proc is not None and child is proc:
             mark_child_stopped_locked(for_idle=False)
     if proc is not None:
@@ -1989,14 +2009,10 @@ def reap_proc_once(proc):
     """Ensure a Popen has its stdin closed and is reaped with bounded terminate->kill at most once."""
     if proc is None:
         return
-    proc_key = id(proc)
     with backend_lock:
-        if proc_key in reaped_procs:
+        if getattr(proc, "_serializer_reaping", False):
             return
-        reaped_procs.add(proc_key)
-        if len(reaped_procs) > 64:
-            reaped_procs.clear()
-            reaped_procs.add(proc_key)
+        proc._serializer_reaping = True
     terminate_proc_cleanly(proc)
 
 
@@ -2004,7 +2020,7 @@ def read_child(gen, proc):
     try:
         for line in proc.stdout:
             with backend_lock:
-                is_retired = (gen in retired_gens) or (child is not proc)
+                is_retired = child is not proc
             if is_retired:
                 continue
             try:
@@ -2037,7 +2053,6 @@ def read_child(gen, proc):
                 if w_gen == gen and waiter[1] is None:
                     waiter[0].set()
         with backend_lock:
-            retired_gens.add(gen)
             if child is proc:
                 mark_child_stopped_locked(for_idle=False)
         # Always close stdin and reap half-closed or exiting child.
@@ -2091,7 +2106,7 @@ def read_janitor(j_read, j_ready, j_results, gen):
                     j_ready.set()
                 elif status.get("idleDetached") or status.get("disconnected") or status.get("targetChanged"):
                     with backend_lock:
-                        if gen != backend_gen or gen in retired_gens:
+                        if gen != backend_gen or child is None:
                             continue
                         if status.get("forced") or status.get("targetChanged") or (status.get("disconnected") and chrome_connected):
                             chrome_revision += 1
@@ -2234,14 +2249,14 @@ def send_and_wait(proc, gen, request_id, line, timeout=None, parent_id=None):
             with pending_lock:
                 if request_id in cancelled_requests or parent_id in cancelled_requests:
                     raise CallCancelledError("MCP request cancelled by client")
-                pending[(gen, request_id)] = [event, None]
+                pending[(gen, request_id)] = [event, None, parent_id]
             proc.stdin.write(line)
             proc.stdin.flush()
     except Exception:
         with pending_lock:
             pending.pop((gen, request_id), None)
         raise
-    return wait_for_response(gen, request_id, event, proc, timeout=timeout)
+    return wait_for_response(gen, request_id, event, proc, timeout=timeout, parent_id=parent_id)
 
 
 def _is_successful_tool_response(response_line):
@@ -2359,6 +2374,8 @@ def ensure_backend(fetch_tools=True):
                 tools_res = None
 
         with backend_lock:
+            if child is not proc or backend_gen != gen:
+                raise RuntimeError("MCP child exited during initialization")
             live_init_result = init_res
             if tools_res is not None:
                 live_tools_result = tools_res
@@ -2387,8 +2404,7 @@ def ensure_backend(fetch_tools=True):
             except OSError:
                 pass
         with backend_lock:
-            retired_gens.add(gen)
-            if child is proc or backend_state == "starting":
+            if gen == backend_gen and (child is proc or backend_state == "starting"):
                 child = None
                 backend_state = "stopped"
                 backend_got_initialized_notif = False
@@ -2401,16 +2417,11 @@ def ensure_backend(fetch_tools=True):
 def stop_backend(for_idle=False):
     global child, backend_state, backend_got_initialized_notif
     with backend_lock:
-        if for_idle:
-            if backend_state != "running" or child is None or active_calls > 0:
-                return False
-            if (time.monotonic() - last_activity) < peekaboo_idle_timeout:
-                return False
+        if for_idle and (not can_idle_stop() or time.monotonic() - last_activity < idle_timeout):
+            return False
         proc = child
-        gen = backend_gen
         if proc is None:
             return False
-        retired_gens.add(gen)
         mark_child_stopped_locked(for_idle=for_idle)
 
     # #7: On transport shutdown (EOF/SIGTERM/SIGINT), detach and release only; never close owned tabs.
@@ -2418,21 +2429,41 @@ def stop_backend(for_idle=False):
     return True
 
 
+def can_idle_stop():
+    # Keep a used Chrome worker until its janitor confirms explicit closure.
+    # Cancellation, partial cleanup and idle detach can leave owned tabs.
+    return (backend_state == "running" and child is not None and active_calls == 0
+            and (not chrome or chrome_used_gen != backend_gen))
+
+
 def idle_watchdog():
-    interval = max(0.05, min(5.0, peekaboo_idle_timeout / 4.0))
     while True:
-        time.sleep(interval)
-        with backend_lock:
+        with backend_cond:
             if shutting_down:
                 return
-            should_stop = (
-                backend_state == "running"
-                and child is not None
-                and active_calls == 0
-                and (time.monotonic() - last_activity) >= peekaboo_idle_timeout
-            )
-        if should_stop:
-            stop_backend(for_idle=True)
+            if not can_idle_stop():
+                backend_cond.wait()
+                continue
+            remaining = idle_timeout - (time.monotonic() - last_activity)
+            if remaining > 0:
+                backend_cond.wait(min(threading.TIMEOUT_MAX, remaining))
+                continue
+        stop_backend(for_idle=True)
+
+
+def begin_call():
+    global active_calls
+    with backend_lock:
+        active_calls += 1
+
+
+def end_call():
+    global active_calls, last_activity
+    with backend_cond:
+        active_calls -= 1
+        last_activity = time.monotonic()
+        if active_calls == 0:
+            backend_cond.notify_all()
 
 
 def native_text_first(response_line):
@@ -2470,7 +2501,7 @@ def check_action_text(proc, gen, request_id, revision, expected):
     with backend_lock:
         if revision != chrome_revision or not chrome_connected or chrome_idle_detached:
             return False
-    verify_id = f"__ser_verify_{gen}_{request_id}"
+    verify_id = f"__ser_verify_{gen}_{time.monotonic_ns()}"
     line = encode({"jsonrpc": "2.0", "id": verify_id, "method": "tools/call",
                    "params": {"name": "browser_wait_for", "arguments": {"text": expected, "time": 5}}})
     try:
@@ -2497,12 +2528,10 @@ def check_action_text(proc, gen, request_id, revision, expected):
 
 
 def handle_tool_call(message, line):
-    global active_calls, last_activity, chrome_connected, last_chrome_tabs_section, observed_revision
+    global chrome_used_gen, chrome_connected, last_chrome_tabs_section, observed_revision
     req_id = message["id"]
     tool_name = (message.get("params") or {}).get("name")
-    with backend_lock:
-        active_calls += 1
-        last_activity = time.monotonic()
+    begin_call()
     app_fd = None
     locked_outer = False
     locked_handshake = False
@@ -2558,6 +2587,7 @@ def handle_tool_call(message, line):
             locked_outer = True
             check_cancelled(req_id)
             response = close_agent_tabs(proc, req_id)
+            janitor_closed = response is not None
             if response is None:
                 response = send_and_wait(proc, active_gen, req_id, line, timeout=call_timeout)
             with backend_lock:
@@ -2565,6 +2595,8 @@ def handle_tool_call(message, line):
                 last_chrome_tabs_section = None
                 if _is_successful_tool_response(response):
                     observed_revision = chrome_revision
+                    if janitor_closed and child is proc:
+                        chrome_used_gen = None
             check_cancelled(req_id)
             write_line(response)
             return
@@ -2574,13 +2606,18 @@ def handle_tool_call(message, line):
         lock_deadline = time.monotonic() + timeout
         acquire_session_lock(lock_deadline, timeout, lock_label(), req_id)
         locked_session = True
+        if chrome:
+            with backend_lock:
+                if child is not proc:
+                    raise RuntimeError("Chrome session ended before dispatch. Action not sent; inspect the tabs again.")
+                chrome_used_gen = active_gen
         if chrome_needs_handshake_lock(message) and handshake_lock_file is not None:
             acquire_flock(handshake_lock_file.fileno(), fcntl.LOCK_EX, lock_label(), deadline=lock_deadline, timeout_total=timeout, request_id=req_id)
             locked_handshake = True
             # Establish the extension/tab-group connection quickly under handshake.lock
             # so slow first calls (navigate / run_code) do not block other connecting agents.
-            if tool_name != "browser_tabs" and _backend_supports_tool("browser_tabs", proc=proc, gen=active_gen):
-                probe_id = f"__ser_connect_{active_gen}_{req_id}"
+            if tool_name != "browser_tabs" and _backend_supports_tool("browser_tabs", proc=proc, gen=active_gen, parent_id=req_id):
+                probe_id = f"__ser_connect_{active_gen}_{time.monotonic_ns()}"
                 probe_line = encode({
                     "jsonrpc": "2.0",
                     "id": probe_id,
@@ -2625,7 +2662,7 @@ def handle_tool_call(message, line):
                     raise RuntimeError("Chrome's tab attachment changed. Action not sent; use browser_tabs list "
                                        "or browser_snapshot and confirm the target before acting.")
             if action_id:
-                if expected and not _backend_supports_tool("browser_wait_for", proc=proc, gen=active_gen):
+                if expected and not _backend_supports_tool("browser_wait_for", proc=proc, gen=active_gen, parent_id=req_id):
                     raise ValueError("Text verification unavailable. Action not sent.")
                 check_cancelled(req_id)
                 reserved = journal.reserve(action_id, tool_name)
@@ -2671,11 +2708,11 @@ def handle_tool_call(message, line):
     except CallCancelledError:
         pass  # MCP sends no reply for a cancelled request; the backend and its tabs stay as they are.
     except Exception as exc:
+        if chrome and isinstance(exc, CallTimeoutError):
+            recycle_stuck_backend(proc, active_gen)
         with pending_lock:
             if req_id in cancelled_requests:
                 return
-        if chrome and isinstance(exc, CallTimeoutError):
-            recycle_stuck_backend(proc, active_gen)
         text = f"MCP backend error: {exc}"
         if isinstance(exc, CallTimeoutError) and chrome:
             text += " Browser session recycled."
@@ -2706,23 +2743,26 @@ def handle_tool_call(message, line):
         if locked_handshake and handshake_lock_file is not None:
             fcntl.flock(handshake_lock_file.fileno(), fcntl.LOCK_UN)
         if locked_session:
-            session_call_lock.release()
-        with backend_lock:
-            active_calls -= 1
-            last_activity = time.monotonic()
+            release_session_lock()
+        end_call()
 
 
 def handle_other_request(message, line):
-    global active_calls, last_activity
+    global chrome_used_gen
     req_id = message["id"]
-    with backend_lock:
-        active_calls += 1
-        last_activity = time.monotonic()
+    begin_call()
     active_gen = None
     try:
         proc, active_gen = ensure_backend(fetch_tools=True)
-        response = send_and_wait(proc, active_gen, req_id, line)
+        discovery = message["method"] in DISCOVERY_LISTS
+        if chrome and not discovery:
+            with backend_lock:
+                if child is proc:
+                    chrome_used_gen = active_gen
+        response = send_and_wait(proc, active_gen, req_id, line, timeout=30 if discovery else None)
         write_line(response)
+    except CallCancelledError:
+        pass
     except Exception as exc:
         write_line(encode({
             "jsonrpc": "2.0",
@@ -2733,18 +2773,27 @@ def handle_other_request(message, line):
         if active_gen is not None:
             with pending_lock:
                 pending.pop((active_gen, req_id), None)
-        with backend_lock:
-            active_calls -= 1
-            last_activity = time.monotonic()
+        end_call()
 
 
 def spawn_worker(target, message, line):
-    t = threading.Thread(target=target, args=(message, line), daemon=True)
+    # Keep reading ping and cancellation even if every slot is occupied.
     with workers_lock:
-        # Prune finished worker threads
         worker_threads[:] = [w for w in worker_threads if w.is_alive()]
-        worker_threads.append(t)
-    t.start()
+        if len(worker_threads) < MAX_WORKERS:
+            t = threading.Thread(target=target, args=(message, line), daemon=True)
+            try:
+                t.start()
+            except RuntimeError:
+                pass
+            else:
+                worker_threads.append(t)
+                return
+    if target is handle_tool_call:
+        with pending_lock:
+            tool_requests.discard(message["id"])
+            cancelled_requests.discard(message["id"])
+    write_line(jsonrpc_error(message["id"], -32000, "Lane busy. Request not dispatched."))
 
 
 def stop_on_signal(signum, frame):
@@ -2775,6 +2824,14 @@ peekaboo_mode = (
 )
 mode_tag = "chrome" if chrome else "headless" if headless else "native" if native else ("peekaboo" if peekaboo_mode == "unified" else (f"peekaboo-{peekaboo_mode}" if peekaboo_mode else "default"))
 
+helper_client = wait_for_user_mod = None
+if peekaboo_mode:
+    try:
+        import helper_client
+        import wait_for_user as wait_for_user_mod
+    except ImportError:
+        pass
+
 lock_root = os.environ.get("MCL_LOCK_DIR") or os.path.expanduser("~/.config/mac-control-lanes/locks")
 os.makedirs(lock_root, mode=0o700, exist_ok=True)
 lock_path = os.path.join(lock_root, lock_name + ".lock")
@@ -2792,22 +2849,26 @@ cache_root = (
     or os.path.expanduser("~/.config/mac-control-lanes/mcp-cache")
 )
 safe_lock = re.sub(r"[^A-Za-z0-9._-]+", "-", lock_name).strip("-") or "lane"
-journal = chrome_actions.Journal(lock_name) if chrome else None
+journal = None
+if chrome:
+    import chrome_actions
+    journal = chrome_actions.Journal(lock_name)
 cache_path = os.path.join(cache_root, f"{safe_lock}-{mode_tag}.json")
 current_fingerprint = compute_fingerprint()
 cache = load_cache()
 
+idle_variable = ("AGENT_CHROME_DISCOVERY_IDLE_TIMEOUT" if chrome else
+                 "AGENT_HEADLESS_IDLE_TIMEOUT" if headless else "AGENT_PEEKABOO_IDLE_TIMEOUT")
+idle_default = 30.0 if chrome else DEFAULT_PEEKABOO_IDLE_TIMEOUT
 try:
-    peekaboo_idle_timeout = float(os.environ.get(
-        "AGENT_HEADLESS_IDLE_TIMEOUT" if headless else "AGENT_PEEKABOO_IDLE_TIMEOUT", str(DEFAULT_PEEKABOO_IDLE_TIMEOUT)))
+    idle_timeout = float(os.environ.get(idle_variable, str(idle_default)))
 except ValueError:
-    peekaboo_idle_timeout = DEFAULT_PEEKABOO_IDLE_TIMEOUT
+    idle_timeout = idle_default
 
 child = None
 backend_state = "stopped"
 backend_gen = 0
-retired_gens = set()
-reaped_procs = set()
+chrome_used_gen = None
 backend_got_initialized_notif = False
 active_calls = 0
 last_activity = time.monotonic()
@@ -2826,7 +2887,8 @@ last_chrome_tabs_section = None
 
 backend_lock = threading.RLock()
 backend_cond = threading.Condition(backend_lock)
-session_call_lock = threading.Lock()
+session_busy = False
+session_waiters = {}
 child_io_lock = threading.Lock()
 pending = {}
 tool_requests = set()
@@ -2839,7 +2901,7 @@ janitor_results = None
 workers_lock = threading.Lock()
 worker_threads = []
 
-if (peekaboo_mode or headless or native) and peekaboo_idle_timeout > 0:
+if (peekaboo_mode or headless or native or chrome) and idle_timeout > 0:
     threading.Thread(target=idle_watchdog, daemon=True).start()
 
 signal.signal(signal.SIGINT, stop_on_signal)
@@ -2916,6 +2978,7 @@ try:
                 raw_reply = encode({"jsonrpc": "2.0", "id": req_id, "result": cached_tools_copy})
                 write_line(describe_tools(raw_reply) if (chrome or headless or peekaboo_mode) else raw_reply)
                 continue
+            begin_call()
             try:
                 proc, active_gen = ensure_backend(fetch_tools=False)
                 raw_reply = send_and_wait(proc, active_gen, req_id, line, timeout=30.0)
@@ -2937,7 +3000,21 @@ try:
                     "id": req_id,
                     "error": {"code": -32000, "message": f"MCP backend tools/list failed: {exc}"},
                 }))
+            finally:
+                end_call()
             continue
+
+        if has_id and method in DISCOVERY_LISTS and "cursor" not in (message.get("params") or {}):
+            capability, result_key = DISCOVERY_LISTS[method]
+            with backend_lock:
+                req_proto = (client_init_params or {}).get("protocolVersion")
+                init, _ = cached_entry_for_protocol(cache, req_proto)
+                if backend_state == "running":
+                    init = live_init_result
+                caps = (init or {}).get("capabilities")
+            if isinstance(caps, dict) and capability not in caps:
+                write_line(encode({"jsonrpc": "2.0", "id": req_id, "result": {result_key: []}}))
+                continue
 
         if method == "ping" and has_id:
             # #28: Answer MCP ping locally without resetting backend idle time.
@@ -2974,20 +3051,28 @@ try:
         if method == "notifications/cancelled":
             cancel_params = message.get("params") or {}
             cancel_id = cancel_params.get("requestId") if isinstance(cancel_params, dict) else None
-            if isinstance(cancel_id, (str, int)) and not isinstance(cancel_id, bool):
-                with pending_lock:
-                    if cancel_id in tool_requests:
+            if not isinstance(cancel_id, (str, int)) or isinstance(cancel_id, bool):
+                continue
+            with pending_lock:
+                if cancel_id in tool_requests:
+                    cancelled_requests.add(cancel_id)
+                    if cancel_id in session_waiters:
+                        session_waiters[cancel_id].set()
+                for (p_gen, p_id), waiter in pending.items():
+                    if p_id == cancel_id or waiter[2] == cancel_id:
                         cancelled_requests.add(cancel_id)
-                    for (_, p_id), waiter in list(pending.items()):
-                        if p_id == cancel_id:
-                            cancelled_requests.add(cancel_id)
-                            waiter[0].set()
-                            break
-                    else:
-                        continue
+                        waiter[0].set()
+                        if p_id != cancel_id:
+                            cancel_params["requestId"] = p_id
+                            line = encode(message)
+                        break
+                else:
+                    continue
 
-        # Notifications or replies to server-initiated requests: forward only if backend is running.
+        # Never send a cancellation for a retired worker to its replacement.
         with backend_lock:
+            if method == "notifications/cancelled" and p_gen != backend_gen:
+                continue
             proc = child if backend_state == "running" else None
         if proc is not None:
             try:
@@ -3010,6 +3095,9 @@ finally:
         with backend_lock:
             eof_deadline = shutdown_deadline
             backend_cond.notify_all()
+        with pending_lock:
+            for ready in session_waiters.values():
+                ready.set()
         with workers_lock:
             pending_workers = list(worker_threads)
         for w in pending_workers:

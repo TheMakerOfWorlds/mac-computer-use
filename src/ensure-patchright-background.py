@@ -92,10 +92,68 @@ def patch_connect_link(source, bundle):
     raise RuntimeError(f"unexpected Patchright URL layout in {bundle}")
 
 
+# The tools snapshot renderer consumes only download events. Network requests
+# have a separate query API and console messages already have a dedicated log.
+# Budget URL and POST data directly. The count also limits metadata-only traffic.
+REQUEST_HISTORY = """      _rememberRequest(request2) {
+        const index = ++this._requestNumber;
+        const bytes = 2 * request2.url().length + (request2.postDataBuffer()?.byteLength || 0);
+        if (bytes > 8388608)
+          return;
+        this._requests.set(index, { request: request2, bytes });
+        this._requestBytes += bytes;
+        while (this._requests.size > 512 || this._requestBytes > 8388608) {
+          const oldest = this._requests.keys().next().value;
+          this._requestBytes -= this._requests.get(oldest).bytes;
+          this._requests.delete(oldest);
+        }
+      }
+      _resetRequests() {
+        this._requests.clear();
+        this._requestBytes = 0;
+      }"""
+
+
+def patch_tab_history(source, bundle):
+    if REQUEST_HISTORY in source:
+        return source
+    replacements = [
+        ("        this._requests = [];", """        this._requests = new Map();
+        this._requestNumber = 0;
+        this._requestBytes = 0;""", 1),
+        ("      _handleRequest(request2) {", REQUEST_HISTORY + "\n      _handleRequest(request2) {", 1),
+        ("this._requests.push(request2);", "this._rememberRequest(request2);", 2),
+        ("        this._requests.length = 0;", "        this._resetRequests();", 2),
+        ("""        for (let i = 0; i < allRequests.length; i++) {
+          const request2 = allRequests[i];""",
+         """        if (tab2._requestNumber > allRequests.size)
+          lines.push("History limited to recent requests. Older or oversized entries may be unavailable.");
+        for (const [index, { request: request2 }] of allRequests) {""", 1),
+        ("lines.push(`${i + 1}. ${renderRequestLine(request2)}`);",
+         "lines.push(`${index}. ${renderRequestLine(request2)}`);", 1),
+        ("const request2 = allRequests[params2.index - 1];",
+         "const request2 = allRequests.get(params2.index)?.request;", 1),
+        ("        this._recentEventEntries.push(entry);", """        if (entry.type !== "download-start" && entry.type !== "download-finish")
+          return;
+        this._recentEventEntries.push(entry);
+        if (this._recentEventEntries.length > 128)
+          this._recentEventEntries.shift();""", 1),
+        ("        this._downloads.push(entry);", """        this._downloads.push(entry);
+        if (this._downloads.length > 64)
+          this._downloads.shift();""", 1),
+    ]
+    for original, replacement, count in replacements:
+        if source.count(original) != count:
+            raise RuntimeError(f"unexpected Patchright tab history layout in {bundle}: {original[:50]}")
+        source = source.replace(original, replacement)
+    return source
+
+
 def patch_bundle(path):
     bundle = pathlib.Path(path)
-    source = bundle.read_text()
-    changed = False
+    original_source = bundle.read_text()
+    source = patch_tab_history(original_source, bundle)
+    changed = source != original_source
 
     constructor = """        this._profileDirectory = profileDirectory;
         this._protocolVersion = parseInt(process.env.PWTEST_EXTENSION_PROTOCOL ?? VERSION.toString(), 10);"""

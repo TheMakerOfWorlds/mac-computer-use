@@ -65,6 +65,45 @@ import Vision
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
+    @Test func recognitionSharesIdenticalWorkAndCapsDistinctJobs() async throws {
+        let image = ImagePayload(imageID: "fixture", sha256: String(repeating: "a", count: 64), mimeType: "image/png",
+                                 width: 20, height: 20, dataBase64: "fixture")
+        let session = UUID()
+        let key = OCRImageKey(session: session, epoch: 0, image: image)
+        let other = OCRImageKey(session: UUID(), epoch: 0, image: image)
+        let next = OCRImageKey(session: session, epoch: 1, image: image)
+        let gate = RecognitionGate()
+        let pool = ScreenshotOCRPool { _ in try await gate.run() }
+        let first = Task { try await pool.read(image, key: key) }
+        let second = Task { try await pool.read(image, key: other) }
+        try await gate.waitForBoth()
+        let overflow = try await pool.read(image, key: next)
+        #expect(overflow.metadata["status"] == .string("unavailable"))
+        // Seven callers can join the first request. The eighth extra caller
+        // must be refused even while the recognizer is still suspended.
+        let (stream, replies) = AsyncStream.makeStream(of: ScreenshotOCR.self)
+        let copies = (0..<8).map { _ in Task {
+            let value = try await pool.read(image, key: key)
+            replies.yield(value)
+            return value
+        } }
+        var iterator = stream.makeAsyncIterator()
+        let refused = await iterator.next()
+        #expect(refused?.metadata["status"] == .string("unavailable"))
+        first.cancel()
+        await #expect(throws: CancellationError.self) { try await first.value }
+        await gate.release()
+        var completed = 0
+        for copy in copies {
+            if try await copy.value.metadata["status"] == .string("ok") { completed += 1 }
+        }
+        #expect(completed == 7)
+        #expect(try await second.value.metadata["status"] == .string("ok"))
+        #expect(await gate.calls == 2)
+        #expect(try await pool.read(image, key: next).metadata["status"] == .string("ok"))
+        #expect(await gate.calls == 3)
+    }
+
     @Test func missingOrOmittedImagesDoNotRunRecognition() async throws {
         let backend = FixtureBackend(), service = backend.service()
         let window = try #require(try await service.listWindows(appBundleID: nil).first?.handle)
@@ -77,5 +116,25 @@ import Vision
         #expect(result.structuredContent?["image"] == nil && backend.state.withLock { $0.captureCalls } == 0)
         guard case let .text(text) = result.content.first else { Issue.record("Missing AX text"); return }
         #expect(text.hasSuffix("Save\nno image") && !text.contains("OCR"))
+    }
+}
+
+private actor RecognitionGate {
+    private(set) var calls = 0
+    private var released = false
+
+    func release() { released = true }
+
+    func waitForBoth() async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while calls < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(calls == 2)
+    }
+
+    func run() async throws -> ScreenshotOCR {
+        calls += 1
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !released, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        return ScreenshotOCR.project([], width: 20, height: 20)
     }
 }

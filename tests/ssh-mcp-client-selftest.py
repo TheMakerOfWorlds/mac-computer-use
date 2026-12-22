@@ -158,6 +158,34 @@ check("next call works", bool(result) and not result.get("isError"))
 check("cancelled call never sent or answered", lane.wait(2, .2) is None and not record.exists())
 lane.close()
 
+print("2d. Cancel a full queue during connection and verify the unused worker disconnects")
+gate = Path(fixture_home.name, "burst-gate")
+lane = Lane("selftest-live", "ssh-run-local", {"FAKE_SERVER_INIT_GATE": str(gate)})
+lane.start()
+for idx in range(2, 35):
+    lane.send("tools/call", {"name": "sleep", "arguments": {"record": str(record)}}, idx)
+check("bounded admission", "not dispatched" in (lane.wait(34, 3) or {}).get("error", {}).get("message", ""))
+for idx in range(2, 34):
+    lane.send("notifications/cancelled", {"requestId": idx})
+lane.send("ping", {}, 35)
+check("queue cleared before handshake", "result" in (lane.wait(35, 2) or {}))
+gate.touch()
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline and subprocess.run(["pgrep", "-P", str(lane.proc.pid)], capture_output=True).returncode == 0:
+    time.sleep(.05)
+check("no connection or dispatched calls left", time.monotonic() < deadline and not record.exists())
+result, text, took = lane.call("permissions", {}, 2)
+check("reused ID works after cancellation", bool(result) and not result.get("isError"))
+lane.close()
+
+print("2e. SSH launch failure releases the request ID")
+lane = Lane("selftest-live", str(Path(fixture_home.name, "missing-ssh")))
+lane.start()
+for attempt in range(2):
+    lane.send("tools/call", {"name": "permissions", "arguments": {}}, 2)
+    check("launch failure returns offline", (lane.wait(2, 3) or {}).get("result", {}).get("isError"))
+lane.close()
+
 print("3. Saved tool list, other Mac offline")
 shutil.copy(cache_path("selftest-live"), cache_path("selftest-offline"))
 lane = Lane("selftest-offline", "ssh-offline")

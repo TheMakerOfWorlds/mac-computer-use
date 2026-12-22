@@ -737,13 +737,19 @@ const { spawn } = require('node:child_process');
         state = self.tmp / 'test-broker.json'
         env = {'AGENT_CDP_BROKER_STATE': str(state), 'AGENT_CHROME_USER_DATA_DIR': str(self.tmp)}
         script = f"""
+const cp = require('node:child_process');
+const spawn = cp.spawn;
+let launches = 0;
+cp.spawn = (...args) => {{ launches++; return spawn(...args); }};
 const {{ ensureBrokerRunning }} = require({json.dumps(str(CLIENT))});
 Promise.all(Array.from({{ length: 4 }}, () => ensureBrokerRunning()))
-  .then(states => console.log(JSON.stringify([...new Set(states.map(state => state.pid))])));
+  .then(states => console.log(JSON.stringify({{ pids: [...new Set(states.map(state => state.pid))], launches }})));
 """
         for sig in (signal.SIGKILL, signal.SIGTERM):
-            pids = self._run_node(script, env)
+            result = self._run_node(script, env)
+            pids = result["pids"]
             try:
+                self.assertEqual(result["launches"], 1)
                 self.assertEqual(len(pids), 1)
                 with Path(str(state) + '.lock').open('rb') as lock:
                     with self.assertRaises(BlockingIOError):
@@ -856,6 +862,20 @@ setImmediate(() => {
 });
 """)
 
+    def _wait_for_headless_port(self, profile, child):
+        active = profile / "DevToolsActivePort"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            self.assertIsNone(child.poll(), "Headless Chrome exited during startup")
+            try:
+                port, ws_path = active.read_text().splitlines()[:2]
+                if port.isdigit() and ws_path.startswith("/devtools/browser/"):
+                    return port, ws_path
+            except (FileNotFoundError, ValueError):
+                pass
+            time.sleep(.1)
+        self.fail("Headless Chrome did not publish a DevTools port within 30 seconds")
+
     def test_real_headless_tab_group_extension_and_native_host(self):
         chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         if not os.path.isfile(chrome):
@@ -886,11 +906,7 @@ setImmediate(() => {
                 child.kill()
                 child.wait()
         self.addCleanup(stop)
-        active = profile / "DevToolsActivePort"
-        deadline = time.monotonic() + 15
-        while not active.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        port, ws_path = active.read_text().splitlines()[:2]
+        port, ws_path = self._wait_for_headless_port(profile, child)
         script = NODE_TEST + RELAY_CLIENT + """
 const { CDPBroker } = require('./src/cdp-broker.cjs');
 (async () => {
@@ -1063,19 +1079,19 @@ const { CDPBroker } = require('./src/cdp-broker.cjs');
                 chrome_proc.wait()
         self.addCleanup(stop_chrome)
 
-        active = ud / "DevToolsActivePort"
-        deadline = time.time() + 15
-        while not active.exists() and time.time() < deadline:
-            time.sleep(0.1)
-        self.assertTrue(active.exists(), "headless Chrome did not write DevToolsActivePort")
-        cport, cpath = active.read_text().strip().splitlines()[:2]
+        cport, cpath = self._wait_for_headless_port(ud, chrome_proc)
 
         subprocess.run([self.node, "-e", f"""
 const {{ ws: WebSocket }} = require({json.dumps(str(core_lib / 'utilsBundle.js'))});
 const ws = new WebSocket('ws://127.0.0.1:{cport}{cpath}');
 ws.once('open', () => ws.send(JSON.stringify({{ id: 1, method: 'Extensions.loadUnpacked', params: {{ path: {json.dumps(str(ext_dir))} }} }})));
-ws.on('message', () => {{ ws.close(); process.exit(0); }});
-setTimeout(() => process.exit(1), 5000);
+ws.on('message', data => {{
+  const reply = JSON.parse(String(data));
+  if (reply.id !== 1) return;
+  ws.close();
+  process.exit(reply.error ? 1 : 0);
+}});
+setTimeout(() => process.exit(1), 15000);
 """], check=True)
 
         # Start a test CDPBroker instance whose openTabFn uses headless Target.createTarget
