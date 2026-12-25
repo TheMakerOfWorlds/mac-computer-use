@@ -149,6 +149,91 @@ def patch_tab_history(source, bundle):
     return source
 
 
+CONNECT_HOOK = "globalThis.__mclConnects?.abandon("
+
+
+def patch_connect_cleanup(source, bundle):
+    """Close the tab of a failed connection through the extension, not by its URL.
+
+    The connect page becomes about:blank before its handshake finishes, so _closeConnectPage cannot
+    find it by URL any more (and AppleScript is often denied to background agents). The janitor keeps
+    the relay listening instead and closes the tab once the extension reports it.
+    Applies on top of the connection patches in patch_bundle, so engines patched by an earlier release upgrade.
+    """
+    if CONNECT_HOOK in source:
+        return source
+    replacements = [
+        ("""        this._connectMarker = encodeURIComponent(mcpRelayEndpoint);
+""", """        this._connectMarker = encodeURIComponent(mcpRelayEndpoint);
+        globalThis.__mclConnects?.opened(this._extensionPath);
+"""),
+        ("""          this._connectMarker = void 0;
+          debugLogger2("Extension connection established");
+        } catch (error) {
+          await this._closeConnectPage();
+          throw error;
+""", """          this._connectMarker = void 0;
+          globalThis.__mclConnects?.established(this._extensionPath);
+          debugLogger2("Extension connection established");
+        } catch (error) {
+          this._abandoned = globalThis.__mclConnects?.abandon(this._extensionPath);
+          const closing = this._closeConnectPage();
+          if (!this._abandoned)
+            await closing;
+          throw error;
+"""),
+        ("""      stop() {
+        this._closeConnections("Server stopped");
+""", """      stop() {
+        if (this._abandoned) {
+          const abandoned = this._abandoned;
+          this._abandoned = void 0;
+          void abandoned.then(() => this.stop());
+          return;
+        }
+        this._closeConnections("Server stopped");
+"""),
+    ]
+    for original, replacement in replacements:
+        if source.count(original) != 1:
+            raise RuntimeError(f"unexpected Patchright connection layout in {bundle}: {original.strip()[:50]}")
+        source = source.replace(original, replacement)
+    return source
+
+
+def patch_tab_list(source, bundle):
+    """List tabs without opening one: the stock action leaves a blank tab after the last one was closed."""
+    original = """          case "list": {
+            await context.ensureTab();
+"""
+    replacement = """          case "list": {
+            await context.ensureBrowserContext();
+            if (context.currentTab())
+              await context.ensureTab();
+"""
+    if replacement in source:
+        return source
+    if source.count(original) != 1:
+        raise RuntimeError(f"unexpected Patchright tab list layout in {bundle}")
+    return source.replace(original, replacement)
+
+
+def patch_tool_report(source, bundle):
+    """Tell the janitor which tools ran: once one can have left script behind, no tab is closed as unused."""
+    original = """        context.setRunningTool(name);
+        let responseObject;
+"""
+    replacement = """        context.setRunningTool(name);
+        globalThis.__mclToolCalled?.(name);
+        let responseObject;
+"""
+    if replacement in source:
+        return source
+    if source.count(original) != 1:
+        raise RuntimeError(f"unexpected Patchright tool dispatch layout in {bundle}")
+    return source.replace(original, replacement)
+
+
 def patch_bundle(path):
     bundle = pathlib.Path(path)
     original_source = bundle.read_text()
@@ -249,7 +334,7 @@ def patch_bundle(path):
           throw error;
         }
       }"""
-    if establish_replacement not in source:
+    if establish_replacement not in source and CONNECT_HOOK not in source:
         if source.count(establish) != 1:
             raise RuntimeError(f"unexpected Patchright connection layout in {bundle}")
         source = source.replace(establish, establish_replacement, 1)
@@ -260,7 +345,7 @@ def patch_bundle(path):
     href_replacement = """        const href = url3.toString();
         this._connectMarker = encodeURIComponent(mcpRelayEndpoint);
         const channel = registry.isChromiumAlias(this._browserChannel) ? "chromium" : this._browserChannel;"""
-    if href_replacement not in source:
+    if href_replacement not in source and CONNECT_HOOK not in source:
         if source.count(href_context) != 1:
             raise RuntimeError(f"unexpected Patchright connect URL layout in {bundle}")
         source = source.replace(href_context, href_replacement, 1)
@@ -315,11 +400,17 @@ end run`;
         this._closeConnections("Server stopped");
         void this._wsServer.close().catch(logUnhandledError);
       }"""
-    if stop_replacement not in source:
+    if stop_replacement not in source and CONNECT_HOOK not in source:
         if source.count(stop_context) != 1:
             raise RuntimeError(f"unexpected Patchright stop layout in {bundle}")
         source = source.replace(stop_context, stop_replacement, 1)
         changed = True
+
+    for step in (patch_connect_cleanup, patch_tab_list, patch_tool_report):
+        patched = step(source, bundle)
+        if patched != source:
+            source = patched
+            changed = True
 
     # Phase 4: Create new tabs inactive in background mode
     create_orig = 'const tab2 = await this._sendToExtension("chrome.tabs.create", [{ url: url3 }]);'

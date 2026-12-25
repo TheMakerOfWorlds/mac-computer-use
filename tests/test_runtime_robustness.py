@@ -411,7 +411,10 @@ class FakeSocket extends EventEmitter {{
   const sess5 = new ExtensionSession(s5, {{ ownNewWindowLaunch: true }});
   sess5.owned.add(70);
   sess5.owned.add(71);
-  const closeRes = await sess5.closeTabs();
+  const closeRes = await sess5.closeTabs(300);
+  const openAfterPartialClose = s5.readyState === 1;
+  s5.failRemoveId = null;
+  const retryRes = await sess5.closeTabs(300);
 
   console.log(JSON.stringify({{
     pickerRemoved,
@@ -424,7 +427,7 @@ class FakeSocket extends EventEmitter {{
     reattachedOnFail,
     attachedAfterFail,
     retryKeptAfterFail,
-    closeRes,
+    closeRes, openAfterPartialClose, retryRes, openAfterRetry: s5.readyState === 1,
   }}));
 }})();
 """
@@ -449,6 +452,10 @@ class FakeSocket extends EventEmitter {{
         self.assertEqual(data["closeRes"]["attempted"], [70, 71])
         self.assertEqual(data["closeRes"]["closedIds"], [70])
         self.assertEqual(data["closeRes"]["failedIds"], [71])
+        # The connection is the only handle on the tab that refused to close, so it stays up for a retry.
+        self.assertTrue(data["closeRes"]["stillConnected"] and data["openAfterPartialClose"])
+        self.assertEqual(data["retryRes"]["closedIds"], [71])
+        self.assertFalse(data["retryRes"]["stillConnected"] or data["openAfterRetry"])
 
     def test_07_and_25_chrome_shutdown_does_not_close_tabs_and_partial_browser_close(self):
         sig_log = self.home / "janitor-signals.log"
@@ -463,6 +470,7 @@ def on_usr2(signum, frame):
         f.write("SIGUSR2\\n")
     os.write(fd, (json.dumps({{"closed": 1, "attempted": [10, 11], "closedIds": [10], "failedIds": [11], "connected": True}}) + "\\n").encode())
 signal.signal(signal.SIGUSR2, on_usr2)
+signal.signal(signal.SIGWINCH, lambda *_: os.write(fd, b'{{"retired":true}}\\n'))
 os.write(fd, b'{{"ready":true}}\\n')
 for line in sys.stdin:
     req = json.loads(line)

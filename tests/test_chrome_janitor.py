@@ -41,7 +41,7 @@ class FakeSocket extends EventEmitter {{
     const msg = JSON.parse(String(data));
     this.sent.push(msg);
     if (msg.id && String(msg.id).startsWith('agent-control-')) {{
-      setImmediate(() => this.emit('message', JSON.stringify({{ id: msg.id, result: {{}} }})));
+      setImmediate(() => this.emit('message', JSON.stringify({{ id: msg.id, result: msg.params[1] === 'Runtime.evaluate' ? {{ result: {{ value: true }} }} : {{}} }})));
     }}
   }}
   close() {{ this.readyState = 3; this.emit('close'); }}
@@ -304,6 +304,244 @@ class FakeSocket extends EventEmitter {{
         self.assertEqual(data["announcedSecond"], [])
         self.assertEqual(data["attached"], [42])
         self.assertEqual(data["closeCalls"], 0)
+
+    UNUSED_TABS = """
+const { EventEmitter } = require('events');
+const { ExtensionSession, closeAgentTabs, connectHooks, retireUnusedTabs, toolCalled } = require(__JANITOR__);
+class Extension extends EventEmitter {
+  constructor(relayPath, options = {}) {
+    super();
+    this.readyState = 1; this.removed = []; this.sent = []; this.refusals = 0;
+    this.empty = () => true;  // what Chrome answers when asked whether the document is empty
+    this.session = new ExtensionSession(this, { relayPath, ownNewWindowLaunch: true });
+  }
+  event(method, ...params) { this.emit('message', JSON.stringify({ method, params })); }
+  reply(id, result = {}) { this.emit('message', JSON.stringify({ id, result })); }
+  connect(tabId) {  // a complete connection made by a patched engine
+    connectHooks.opened(this.session.relayPath); this.handshake(tabId); connectHooks.established(this.session.relayPath);
+  }
+  handshake(tabId) { this.event('chrome.tabs.onCreated', { id: tabId, url: 'about:blank' }); this.event('extension.initialized'); }
+  navigate(id, tabId, url) { this.send(JSON.stringify({ id, method: 'chrome.debugger.sendCommand', params: [{ tabId }, 'Page.navigate', { url }] })); }
+  send(data) {
+    const { id, method, params } = JSON.parse(data);
+    this.sent.push(method);
+    if (params[1] === 'Runtime.evaluate') {
+      const value = this.empty(params[0].tabId);
+      return value === undefined ? undefined : setImmediate(() => this.reply(id, { result: { value } }));
+    }
+    if (method !== 'chrome.tabs.remove') return;
+    if (this.refusals-- > 0)
+      return setImmediate(() => this.emit('message', JSON.stringify({ id, error: 'Tabs cannot be edited right now (user may be dragging a tab).' })));
+    this.removed.push(params[0]); setImmediate(() => this.reply(id));
+  }
+  close() { this.readyState = 3; this.emit('close'); }
+}
+const tick = (ms = 20) => new Promise(resolve => setTimeout(resolve, ms));
+"""
+
+    def _unused(self, body):
+        return self._run_node(self.UNUSED_TABS.replace("__JANITOR__", json.dumps(str(JANITOR))) +
+                              "(async () => {" + body + "})();")
+
+    def test_abandoned_connection_closes_its_tab_whenever_the_handshake_finishes(self):
+        data = self._unused("""
+  // Timed out after the extension connected but before it reported the tab.
+  connectHooks.opened('/extension/a');
+  const early = new Extension('/extension/a');
+  const earlyDone = connectHooks.abandon('/extension/a');
+  await tick();
+  const before = [...early.removed];
+  early.handshake(1);
+  // Timed out before the connect page even opened.
+  connectHooks.opened('/extension/b');
+  const lateDone = connectHooks.abandon('/extension/b');
+  await tick();
+  const late = new Extension('/extension/b');
+  late.handshake(2);
+  // A connection that succeeded is left alone, and never opening one is not an error.
+  connectHooks.opened('/extension/c');
+  const good = new Extension('/extension/c');
+  good.handshake(3);
+  connectHooks.established('/extension/c');
+  await Promise.all([earlyDone, lateDone, connectHooks.abandon('/extension/none')]);
+  console.log(JSON.stringify({ before, early: [early.removed, early.readyState],
+    late: [late.removed, late.readyState], good: [good.removed, good.readyState] }));
+""")
+        self.assertEqual(data, {"before": [], "early": [[1], 3], "late": [[2], 3], "good": [[], 1]})
+
+    def test_session_end_closes_only_proven_unused_tabs(self):
+        data = self._unused("""
+  const x = new Extension('/extension/a');
+  x.connect(1);
+  x.navigate(101, 1, 'https://used.test/');
+  x.event('chrome.tabs.onCreated', { id: 99, url: 'about:blank' });             // shared by the user
+  x.event('chrome.tabs.onCreated', { id: 50, url: '', openerTabId: 1 });        // popup, by opener tab
+  x.event('chrome.tabs.onCreated', { id: 51, url: 'about:blank' });             // popup, by opener target
+  x.session._recordTarget(1, { targetId: 't1', type: 'page', url: 'https://used.test/' });
+  x.session._recordTarget(51, { targetId: 't51', type: 'page', url: 'about:blank', openerId: 't1' });
+  for (const tabId of [2, 3, 4, 5, 6, 7, 8]) {
+    x.send(JSON.stringify({ id: tabId, method: 'chrome.tabs.create', params: [{ url: 'about:blank' }] }));
+    x.reply(tabId, { id: tabId });
+  }
+  const page = (tabId, method, params) => x.event('chrome.debugger.onEvent', { tabId }, method, params);
+  page(2, 'Page.frameNavigated', { frame: { url: 'https://page.test/' } });
+  page(3, 'Page.documentOpened', { frame: { url: 'about:blank' } });              // page.setContent
+  page(4, 'Page.frameStartedNavigating', { url: 'https://loading.test/' });       // still loading
+  x.navigate(205, 5, 'https://failed.test/');                                     // the agent used it
+  x.reply(205, { frameId: 'f', errorText: 'net::ERR_ABORTED' });
+  x.empty = tabId => ({ 6: true, 7: false, 8: undefined })[tabId];                // 7: script built a document; 8: no answer
+  void retireUnusedTabs();
+  await tick(200);
+  console.log(JSON.stringify({ owned: [...x.session.owned].sort((a, b) => a - b), removed: x.removed, open: x.readyState }));
+""")
+        self.assertEqual(data["removed"], [6])
+        self.assertEqual(data["owned"], [1, 2, 3, 4, 5, 7, 8, 50, 51])
+        self.assertEqual(data["open"], 1)
+
+    def test_navigation_that_starts_during_the_check_keeps_the_tab(self):
+        data = self._unused("""
+  const x = new Extension('/extension/a');
+  x.connect(1);
+  x.empty = () => {
+    x.event('chrome.debugger.onEvent', { tabId: 1 }, 'Page.frameStartedNavigating', { url: 'https://just.test/' });
+    return true;
+  };
+  await retireUnusedTabs();
+  console.log(JSON.stringify(x.removed));
+""")
+        self.assertEqual(data, [])
+
+    def test_nothing_the_engine_sends_after_the_session_ended_reaches_chrome(self):
+        # An earlier attempt is still connecting, so the backend lingers after a later call timed out.
+        data = self._unused("""
+  connectHooks.opened('/extension/old');
+  connectHooks.abandon('/extension/old');
+  const x = new Extension('/extension/a');
+  x.connect(1);
+  x.navigate(101, 1, 'https://used.test/');
+  void retireUnusedTabs();
+  x.navigate(102, 1, 'https://late.test/');
+  await tick();
+  console.log(JSON.stringify(x.sent));
+""")
+        self.assertEqual(data, ["chrome.debugger.sendCommand"])
+
+    def test_session_ending_mid_connect_waits_for_the_tab(self):
+        data = self._unused("""
+  connectHooks.opened('/extension/a');
+  const x = new Extension('/extension/a');
+  let finished = false;
+  const done = retireUnusedTabs().then(() => { finished = true; });
+  await tick();
+  const waited = !finished;
+  x.handshake(1);
+  connectHooks.established('/extension/a');
+  // The engine now runs the call that was already reported as failed.
+  x.send(JSON.stringify({ id: 7, method: 'chrome.tabs.create', params: [{ url: 'https://late.test/' }] }));
+  await done;
+  console.log(JSON.stringify({ waited, removed: x.removed, sent: x.sent, open: x.readyState }));
+""")
+        self.assertEqual(data, {"waited": True, "removed": [1], "open": 3,
+                                "sent": ["chrome.debugger.sendCommand", "chrome.tabs.remove"]})
+
+    def test_tabs_are_kept_once_a_tool_could_have_left_script_behind(self):
+        # A pending timer or listener leaves no trace in the document, so Chrome still calls it empty.
+        for tool, removed in (("browser_tabs", [1]), ("browser_navigate", [1]), ("browser_evaluate", []),
+                              ("browser_run_code_unsafe", []), ("browser_press_key", []), ("a_page_tool", [])):
+            data = self._unused("""
+  const x = new Extension('/extension/a');
+  x.connect(1);
+  toolCalled('__TOOL__');
+  await retireUnusedTabs();
+  console.log(JSON.stringify(x.removed));
+""".replace("__TOOL__", tool))
+            self.assertEqual(data, removed, tool)
+
+    def test_engine_that_does_not_report_its_tools_keeps_every_tab(self):
+        data = self._unused("""
+  const x = new Extension('/extension/a');
+  x.handshake(1);
+  await retireUnusedTabs();
+  console.log(JSON.stringify(x.removed));
+""")
+        self.assertEqual(data, [])
+
+    def test_blank_tab_that_opened_a_popup_is_kept(self):
+        data = self._unused("""
+  const byTab = new Extension('/extension/a'); byTab.connect(1);
+  byTab.event('chrome.tabs.onCreated', { id: 2, url: 'about:blank', openerTabId: 1 });
+  const byTarget = new Extension('/extension/b'); byTarget.connect(1);
+  byTarget.event('chrome.tabs.onCreated', { id: 2, url: 'about:blank' });
+  byTarget.session._recordTarget(1, { targetId: 't1', type: 'page', url: 'about:blank' });
+  byTarget.session._recordTarget(2, { targetId: 't2', type: 'page', url: 'about:blank', openerId: 't1' });
+  await tick();
+  await retireUnusedTabs();
+  console.log(JSON.stringify([byTab.removed, byTarget.removed]));
+""")
+        self.assertEqual(data, [[], []])
+
+    def test_tab_created_for_a_call_that_already_ended_is_closed(self):
+        data = self._unused("""
+  const x = new Extension('/extension/a');
+  x.connect(1);
+  x.navigate(101, 1, 'https://used.test/');
+  toolCalled('browser_run_code_unsafe');
+  x.send(JSON.stringify({ id: 7, method: 'chrome.tabs.create', params: [{ url: 'about:blank' }] }));
+  let finished = false;
+  const done = retireUnusedTabs().then(() => { finished = true; });
+  await tick();
+  const waited = !finished;
+  x.reply(7, { id: 2 });
+  await done;
+  console.log(JSON.stringify({ waited, removed: x.removed }));
+""")
+        self.assertEqual(data, {"waited": True, "removed": [2]})
+
+    def test_browser_close_does_not_strand_a_tab_that_is_still_connecting(self):
+        data = self._unused("""
+  connectHooks.opened('/extension/a');
+  void connectHooks.abandon('/extension/a');   // the connection timed out
+  connectHooks.opened('/extension/b');         // a cancelled call left this one connecting
+  const a = new Extension('/extension/a'), b = new Extension('/extension/b');
+  const first = await closeAgentTabs();
+  const open = [a.readyState, b.readyState];
+  a.handshake(1);
+  b.handshake(2);
+  connectHooks.established('/extension/b');
+  await tick(50);
+  const second = await closeAgentTabs();
+  console.log(JSON.stringify({ first: [first.stillConnecting, first.connected], open, removed: [a.removed, b.removed],
+    after: [a.readyState, b.readyState], second: second.stillConnecting }));
+""")
+        self.assertEqual(data, {"first": [True, False], "open": [1, 1], "removed": [[1], [2]],
+                                "after": [3, 3], "second": False})
+
+    def test_detach_after_a_timed_out_close_still_counts_as_a_change(self):
+        data = self._unused("""
+  const x = new Extension('/extension/a');
+  x.connect(1);
+  x.send(JSON.stringify({ id: 5, method: 'chrome.debugger.attach', params: [{ tabId: 1 }, '1.3'] }));
+  x.reply(5);
+  const send = x.session.rawSend;
+  let closeId;
+  x.session.rawSend = data => { closeId = JSON.parse(data).id; };  // a dialog blocks the close: no reply
+  const result = await x.session.closeTabs(100);
+  x.session.rawSend = send;
+  x.event('chrome.debugger.onDetach', { tabId: 1 }, 'target_closed');
+  const pending = [...x.session.idleDetached.keys()];
+  x.reply(closeId);  // the close went through after all
+  console.log(JSON.stringify({ stillConnected: result.stillConnected, pending, owned: [...x.session.owned] }));
+""")
+        self.assertEqual(data, {"stillConnected": True, "pending": [1], "owned": []})
+
+    def test_close_retries_while_the_user_drags_a_tab(self):
+        data = self._unused("""
+  const x = new Extension('/extension/a'); x.handshake(1); x.refusals = 2;
+  const result = await x.session.closeTabs();
+  console.log(JSON.stringify({ closed: result.closedIds, stillConnected: result.stillConnected, open: x.readyState }));
+""")
+        self.assertEqual(data, {"closed": [1], "stillConnected": False, "open": 3})
+
 
 if __name__ == "__main__":
     unittest.main()

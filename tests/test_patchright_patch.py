@@ -129,6 +129,8 @@ assert.equal(tab._requests.get(50004).request.id, 50004);
         self.assertFalse(self.patcher.patch_bundle(copy))
         text = copy.read_text()
         self.assertIn("globalThis.__mclCreateBrowser", text)
+        # Without this report every blank tab counts as in use, so a silent miss would bring the leak back.
+        self.assertEqual(text.count("globalThis.__mclToolCalled?.(name);"), 1)
         self.assertIn("const request2 = allRequests.get(params2.index)?.request;", text)
         self.assertIn("for (const [index, { request: request2 }] of allRequests)", text)
         self.assertEqual(text.count("this._rememberRequest(request2);"), 2)

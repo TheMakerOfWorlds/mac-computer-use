@@ -40,6 +40,8 @@ def cleanup(signum, frame):
     signal_status(connected=True, reattached=1, failed=[], pending=[])
     if (home / 'cleanup-error').exists():
         signal_status(connected=False, closed=0, error='fixture failure')
+    elif (home / 'partial').exists():
+        signal_status(connected=True, closed=1, attempted=[11, 12], closedIds=[11], failedIds=[12], stillConnected=True)
     else:
         signal_status(disconnected=True)
         if (home / 'release').exists():
@@ -49,6 +51,7 @@ def cleanup(signum, frame):
 
 signal.signal(signal.SIGHUP, reattach)
 signal.signal(signal.SIGUSR2, cleanup)
+signal.signal(signal.SIGWINCH, lambda *_: signal_status(retired=True))
 with (home / 'starts').open('a') as log:
     print(os.getpid(), file=log)
 signal_status(ready=True)
@@ -318,6 +321,22 @@ class ChromeRecoveryTest(unittest.TestCase):
         self.assertTrue(released.get("isError"))
         self.assertIn("released without confirming closure: [12]", released["content"][0]["text"])
         self.assertNotIn("browser_close", [item["name"] for item in self.log()])
+
+    def test_partial_close_requires_inspection_before_the_next_action(self):
+        client = self.connect()
+        self.call(client, 3, "browser_snapshot")
+        partial = self.home / "partial"
+        partial.touch()
+        reply = self.call(client, 4, "browser_close")
+        self.assertTrue(reply.get("isError"))
+        self.assertIn("Still connected to the rest", reply["content"][0]["text"])
+        self.assertIn("tab attachment changed", self.call(client, 5, target="wrong tab")["content"][0]["text"])
+        self.assertNotIn("browser_click", [item["name"] for item in self.log()])
+        self.call(client, 6, "browser_snapshot")
+        self.assertFalse(self.call(client, 7, target="inspected").get("isError"))
+        partial.unlink()
+        self.assertFalse(self.call(client, 8, "browser_close").get("isError"))
+        self.assertFalse(self.call(client, 9, target="reconnected").get("isError"))
 
     def test_verification_requires_positive_evidence_on_an_attached_page(self):
         client = self.connect()

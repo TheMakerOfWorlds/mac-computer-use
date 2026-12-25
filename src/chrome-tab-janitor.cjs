@@ -17,6 +17,13 @@
 // 4. On SIGUSR2 (triggered by serialized-mcp.py for browser_close), close all
 //    recorded agent-owned tabs, disconnect cleanly (releasing user tabs), and
 //    write one JSON line ({closed, connected}) to fd AGENT_CHROME_JANITOR_FD.
+// 5. Never strand an unused blank tab when a connection attempt fails (even if Chrome
+//    finishes connecting later) or the session ends (SIGWINCH from serialized-mcp.py,
+//    or stdin closing). Only a tab this lane itself opened blank qualifies, only if no
+//    navigation ever started in it and no tool that can run script or input was called,
+//    and only once Chrome confirms its document is empty. Popups never qualify, and any
+//    doubt or timeout keeps the tab: everything else is closed by browser_close or the
+//    agent, never automatically.
 //
 // Every hook is defensive. If anything here fails, the MCP server still runs and
 // serialized-mcp.py falls back to the stock browser_close.
@@ -34,7 +41,17 @@ const EXTENSION_ID = 'mmlmfjhmonkocbjadbfplnigmagldckm';
 const CONNECT_PAGE = `chrome-extension://${EXTENSION_ID}/connect.html`;
 const REQUEST_TIMEOUT_MS = 2000;
 const REATTACH_TIMEOUT_MS = 5000;
+const CLOSE_TIMEOUT_MS = 8000;       // under serialized-mcp.py's 10 s wait for browser_close
+const CLOSE_RETRY_MS = 250;
+const ABANDONED_CONNECT_MS = 120000; // how late a connect page may still open and be closed
 const DEFAULT_IDLE_DETACH_SEC = 45;
+const EXIT_HOLD_MS = 2000;
+const EXIT_HOLD_CONNECTING_MS = 30000;
+// Tools that cannot leave work behind in a blank tab. Navigations are tracked per tab instead.
+const PASSIVE_TOOLS = new Set(['browser_tabs', 'browser_navigate', 'browser_snapshot', 'browser_take_screenshot',
+  'browser_wait_for', 'browser_console_messages', 'browser_network_requests', 'browser_close']);
+const EMPTY_DOCUMENT = `location.href === 'about:blank' && !window.opener && !document.body.shadowRoot &&
+  document.documentElement.outerHTML === '<html><head></head><body></body></html>'`;
 
 function getIdleDetachMs() {
   const raw = process.env.AGENT_CHROME_IDLE_DETACH_TIMEOUT;
@@ -48,6 +65,11 @@ function getIdleDetachMs() {
 
 const sessions = new Set();
 const brokerSessions = new Set();
+// Connect pages this process opened, by relay path, until they connect or their tab is gone.
+const connects = new Map();
+let retiring = false;
+let toolsReported = false;  // the engine is patched to report its tools; without that, assume every tab is in use
+let acted = false;          // a tool ran that can leave a timer, listener or script-built page in a blank tab
 let nextRequestId = 0;
 let notifyStatus = () => {};
 
@@ -70,9 +92,60 @@ function isBlankOrConnectUrl(url) {
   return s === '' || s === 'about:blank' || s.startsWith(CONNECT_PAGE);
 }
 
+function settleConnect(relayPath) {
+  const connect = connects.get(relayPath);
+  if (!connect)
+    return;
+  connects.delete(relayPath);
+  clearTimeout(connect.timer);
+  connect.settle();
+}
+
+// Called by the patched relay (ensure-patchright-background.py). The connect page turns into
+// about:blank before its handshake finishes, so its URL cannot identify it afterwards. Only the
+// extension connection can, which is why an abandoned relay keeps listening until that tab is closed.
+const connectHooks = {
+  opened(relayPath) {
+    toolsReported = true;
+    let settle;
+    const done = new Promise(resolve => { settle = resolve; });
+    connects.set(relayPath, { abandoned: false, done, settle, timer: null });
+  },
+  established(relayPath) {
+    if (!retiring && !connects.get(relayPath)?.abandoned)
+      settleConnect(relayPath);
+  },
+  abandon(relayPath) {
+    const connect = connects.get(relayPath);
+    if (!connect)
+      return Promise.resolve();
+    connect.abandoned = true;
+    clearTimeout(connect.timer);
+    connect.timer = setTimeout(() => settleConnect(relayPath), ABANDONED_CONNECT_MS);
+    connect.timer.unref();
+    for (const session of sessions) {
+      if (session.relayPath === relayPath)
+        void session.discardIfUnwanted();
+    }
+    return connect.done;
+  },
+};
+
+function toolCalled(name) {
+  if (!PASSIVE_TOOLS.has(name))
+    acted = true;
+}
+
+// Tabs Chrome has been asked for but has not reported yet.
+function pendingTabs() {
+  return connects.size + [...sessions].reduce((sum, session) => sum + session.createRequests.size, 0);
+}
+
 class ExtensionSession {
   constructor(socket, options = {}) {
     this.socket = socket;
+    this.relayPath = options.relayPath;
+    this.openedBlank = new Set();    // tabs this lane opened blank; popups are never among them
     this.owned = new Set();
     this.knownTabs = new Set();
     this.tabUrls = new Map();        // tabId -> last observed URL string
@@ -92,8 +165,9 @@ class ExtensionSession {
         process.env.PWTEST_EXTENSION_BACKGROUND === 'true'
       );
     }
-    this.createRequests = new Set();
+    this.createRequests = new Map(); // reqId -> { url, done, settle }
     this.removeRequests = new Map();
+    this.lateRemovals = new Map();   // timed-out removals: a later detach may have another cause
     this.detachRequests = new Map();
     this.infoRequests = new Map();
     this.targetIds = new Map();
@@ -132,6 +206,42 @@ class ExtensionSession {
     if (this.inflightCommands.size > 0 || this.pendingAttachTabs.size > 0)
       return false;
     return true;
+  }
+
+  // Nothing this session has seen suggests the tab was used. Necessary, never sufficient: see closeIfEmpty.
+  looksUnused(tabId) {
+    return this.owned.has(tabId) && this.openedBlank.has(tabId) && !this.navigatedTabs.has(tabId) &&
+      isBlankOrConnectUrl(this.tabUrls.get(tabId));
+  }
+
+  async closeIfEmpty(tabId) {
+    if (!this.looksUnused(tabId))
+      return;
+    const deadline = Date.now() + CLOSE_TIMEOUT_MS;
+    const reply = await this.request('chrome.debugger.sendCommand', [{ tabId }, 'Runtime.evaluate',
+      { expression: EMPTY_DOCUMENT, returnByValue: true }], CLOSE_TIMEOUT_MS);
+    // Ask first, then look again: a navigation may have started while Chrome was answering.
+    if (reply?.result?.result?.value === true && this.looksUnused(tabId))
+      await this._closeTab(tabId, deadline);
+  }
+
+  async closeUnused() {
+    await Promise.all([...this.owned].map(tabId => this.closeIfEmpty(tabId)));
+  }
+
+  // The agent gave up on this connection, or its session ended, before the handshake finished.
+  isUnwanted() {
+    const connect = connects.get(this.relayPath);
+    return Boolean(connect && (connect.abandoned || retiring));
+  }
+
+  async discardIfUnwanted() {
+    if (!this.initialized || !this.isUnwanted())
+      return;
+    await this.closeUnused();
+    if (this.isOpen())
+      this.socket.close(1000, 'connection abandoned');
+    settleConnect(this.relayPath);
   }
 
   resetIdleTimer() {
@@ -274,6 +384,10 @@ class ExtensionSession {
   }
 
   onOutgoing(data, rest) {
+    // The session ended, or the call that opened this connection was already reported as failed.
+    // Whatever the engine still wants to do must not happen late.
+    if (retiring || this.isUnwanted())
+      return;
     const message = parse(data);
     if (!message || !message.method)
       return this.rawSend(data, ...rest);
@@ -283,7 +397,9 @@ class ExtensionSession {
       this.inflightCommands.add(message.id);
 
     if (message.method === 'chrome.tabs.create' && message.id !== undefined) {
-      this.createRequests.add(message.id);
+      let settle;
+      const done = new Promise(resolve => { settle = resolve; });
+      this.createRequests.set(message.id, { url: params[0]?.url, done, settle });
       this.resetIdleTimer();
       return this.rawSend(data, ...rest);
     }
@@ -313,21 +429,10 @@ class ExtensionSession {
       if (tabId !== undefined && !target.sessionId && cdpMethod === 'Target.getTargetInfo' &&
           !cdpParams?.targetId && message.id !== undefined)
         this.infoRequests.set(message.id, tabId);
-      if (
-        tabId !== undefined &&
-        tabId === this.initialBlankTabId &&
-        cdpMethod === 'Page.navigate' &&
-        cdpParams &&
-        typeof cdpParams.url === 'string' &&
-        cdpParams.url &&
-        !isBlankOrConnectUrl(cdpParams.url)
-      ) {
+      if (tabId !== undefined && cdpMethod === 'Page.navigate' && typeof cdpParams?.url === 'string' &&
+          !isBlankOrConnectUrl(cdpParams.url)) {
         this._markTabNavigated(tabId, cdpParams.url);
-      } else if (
-        tabId !== undefined &&
-        tabId === this.initialBlankTabId &&
-        cdpMethod === 'Page.setDocumentContent'
-      ) {
+      } else if (tabId !== undefined && cdpMethod === 'Page.setDocumentContent') {
         this._markTabNavigated(tabId);
       }
       this.resetIdleTimer();
@@ -340,7 +445,8 @@ class ExtensionSession {
 
   _forgetTab(tabId) {
     for (const collection of [this.owned, this.knownTabs, this.tabUrls, this.navigatedTabs, this.attachedTabs,
-      this.pendingAttachTabs, this.idleDetached, this.failedAttachTabs, this.targetIds, this.popupCandidates])
+      this.pendingAttachTabs, this.idleDetached, this.failedAttachTabs, this.targetIds, this.popupCandidates,
+      this.openedBlank])
       collection.delete(tabId);
     if (this.initialBlankTabId === tabId)
       this.initialBlankTabId = null;
@@ -359,6 +465,7 @@ class ExtensionSession {
     for (const owner of this.owned) {
       if (this.targetIds.get(owner) === info.openerId) {
         this.owned.add(tabId);
+        this._markTabNavigated(owner);  // its script may still be driving the popup
         this._maybeCloseUnusedInitialBlank(tabId);
         return;
       }
@@ -369,15 +476,9 @@ class ExtensionSession {
     if (!this.ownNewWindowLaunch)
       return;
     const blankId = this.initialBlankTabId;
-    if (
-      blankId !== null &&
-      blankId !== newTabId &&
-      this.owned.has(blankId) &&
-      !this.navigatedTabs.has(blankId) &&
-      isBlankOrConnectUrl(this.tabUrls.get(blankId))
-    ) {
+    if (blankId !== null && blankId !== newTabId && this.looksUnused(blankId)) {
       this.initialBlankTabId = null;
-      void this.request('chrome.tabs.remove', [blankId]);
+      void this.closeIfEmpty(blankId);
     }
   }
 
@@ -402,9 +503,10 @@ class ExtensionSession {
         this.infoRequests.delete(message.id);
         this._recordTarget(tabId, message.result?.targetInfo);
       }
-      if (this.removeRequests.has(message.id)) {
-        const tabIds = this.removeRequests.get(message.id);
+      const tabIds = this.removeRequests.get(message.id) || this.lateRemovals.get(message.id);
+      if (tabIds) {
         this.removeRequests.delete(message.id);
+        this.lateRemovals.delete(message.id);
         if (!message.error) {
           for (const tabId of tabIds)
             this._forgetTab(tabId);
@@ -435,11 +537,19 @@ class ExtensionSession {
           this.idleDetached.set(tabId, { id: tabId });
           this._notifyAttachResult(tabId, false);
         }
-      } else if (this.createRequests.delete(message.id) && message.result && message.result.id !== undefined) {
-        const newTabId = message.result.id;
-        this.owned.add(newTabId);
-        this.knownTabs.add(newTabId);
-        this._maybeCloseUnusedInitialBlank(newTabId);
+      } else if (this.createRequests.has(message.id)) {
+        const { url, settle } = this.createRequests.get(message.id);
+        const newTabId = message.result?.id;
+        this.createRequests.delete(message.id);
+        if (newTabId !== undefined) {
+          this.owned.add(newTabId);
+          this.knownTabs.add(newTabId);
+          if (isBlankOrConnectUrl(url))
+            this.openedBlank.add(newTabId);
+          this._maybeCloseUnusedInitialBlank(newTabId);
+        }
+        // Created for a call that already ended: the engine never got to use it.
+        settle(retiring && newTabId !== undefined ? this.closeIfEmpty(newTabId) : undefined);
         this.resetIdleTimer();
       } else if (this.inflightCommands.size === 0) {
         this.resetIdleTimer();
@@ -465,9 +575,11 @@ class ExtensionSession {
           (isConnectPage || (this.ownNewWindowLaunch && looksLikeNewWindowFirstTab && (url === 'about:blank' || url === '')))
         ) {
           this.owned.add(tab.id);
+          this.openedBlank.add(tab.id);
           this.initialBlankTabId = tab.id;
         } else if (this.initialized && tab.openerTabId !== undefined && this.owned.has(tab.openerTabId)) {
           this.owned.add(tab.id);
+          this._markTabNavigated(tab.openerTabId);  // its script may still be driving the popup
           this._maybeCloseUnusedInitialBlank(tab.id);
         } else if (this.initialized && tab.openerTabId === undefined) {
           this.popupCandidates.add(tab.id);
@@ -508,6 +620,12 @@ class ExtensionSession {
             const frameUrl = cdpParams.frame && cdpParams.frame.url;
             if (frameUrl && !isBlankOrConnectUrl(frameUrl))
               this._markTabNavigated(tabId, String(frameUrl));
+          } else if (cdpMethod === 'Page.frameStartedNavigating' || cdpMethod === 'Page.frameRequestedNavigation' ||
+              cdpMethod === 'Page.frameScheduledNavigation') {
+            if (!isBlankOrConnectUrl(cdpParams.url))
+              this._markTabNavigated(tabId, String(cdpParams.url));  // counts even before it loads
+          } else if (cdpMethod === 'Page.documentOpened') {
+            this._markTabNavigated(tabId);  // page.setContent and document.write keep the about:blank URL
           } else if (cdpMethod === 'Page.navigatedWithinDocument') {
             this._markTabNavigated(tabId, cdpParams.url ? String(cdpParams.url) : undefined);
           } else if (cdpMethod === 'Target.targetInfoChanged') {
@@ -552,11 +670,13 @@ class ExtensionSession {
       }
       case 'extension.initialized':
         this.initialized = true;
+        void this.discardIfUnwanted();
         break;
     }
   }
 
   onClosed() {
+    settleConnect(this.relayPath);
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -570,9 +690,14 @@ class ExtensionSession {
     this.inflightCommands.clear();
     this.infoRequests.clear();
     this.removeRequests.clear();
+    this.lateRemovals.clear();
+    for (const { settle } of this.createRequests.values())
+      settle();
+    this.createRequests.clear();
     this.detachRequests.clear();
     this.targetIds.clear();
     this.popupCandidates.clear();
+    this.openedBlank.clear();
     for (const set of this.attachWaiters.values()) {
       for (const resolve of set)
         resolve(false);
@@ -585,7 +710,7 @@ class ExtensionSession {
       notifyStatus({ disconnected: true });
   }
 
-  request(method, params) {
+  request(method, params, timeoutMs = REQUEST_TIMEOUT_MS) {
     if (!this.isOpen())
       return Promise.resolve(undefined);
     const id = `agent-control-${++nextRequestId}`;
@@ -594,9 +719,12 @@ class ExtensionSession {
     return new Promise(resolve => {
       const timer = setTimeout(() => {
         this.requests.delete(id);
-        this.removeRequests.delete(id);
+        if (this.removeRequests.has(id)) {
+          this.lateRemovals.set(id, this.removeRequests.get(id));  // a late reply still means the tab is gone
+          this.removeRequests.delete(id);
+        }
         resolve(undefined);
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       this.requests.set(id, message => {
         clearTimeout(timer);
         resolve(message);
@@ -612,58 +740,76 @@ class ExtensionSession {
     });
   }
 
+  // Close one tab, retrying refusals such as "user may be dragging a tab".
+  async _closeTab(tabId, deadline) {
+    for (;;) {
+      const reply = await this.request('chrome.tabs.remove', [tabId], Math.max(0, deadline - Date.now()));
+      if (reply && !reply.error)
+        return 'closed';
+      if (/not owned by this client/.test(JSON.stringify(reply?.error)))
+        return 'released';
+      if (!reply || !this.isOpen() || Date.now() + CLOSE_RETRY_MS >= deadline)
+        return 'failed';
+      await new Promise(resolve => setTimeout(resolve, CLOSE_RETRY_MS));
+    }
+  }
+
   // Close this session's tabs, then disconnect. Disconnecting releases any
   // tab the user shared by dragging it into the group, without closing it.
-  async closeTabs() {
-    if (this.idleTimer) {
+  // While a tab refuses to close, stay connected: this connection is the only
+  // way to find that tab again, so browser_close can be repeated.
+  async closeTabs(timeoutMs = CLOSE_TIMEOUT_MS) {
+    const attempted = [...this.owned];
+    const deadline = Date.now() + timeoutMs;
+    const ids = { closed: [], released: [], failed: [] };
+    await Promise.all(attempted.map(async tabId => {
+      const outcome = await this._closeTab(tabId, deadline);
+      ids[outcome].push(tabId);
+      if (outcome === 'released')
+        this._forgetTab(tabId);
+    }));
+    for (const list of Object.values(ids))
+      list.sort((a, b) => attempted.indexOf(a) - attempted.indexOf(b));
+    const stillConnected = ids.failed.length > 0 && this.isOpen();
+    if (!stillConnected) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
+      this.attachedTabs.clear();
+      this.pendingAttachTabs.clear();
+      this.idleDetached.clear();
+      this.failedAttachTabs.clear();
+      if (this.isOpen())
+        this.socket.close(1000, 'browser_close');
+      await Promise.race([this.closed, new Promise(resolve => setTimeout(resolve, REQUEST_TIMEOUT_MS))]);
+      // Let the relay finish resetting so the next tool call reconnects cleanly.
+      await new Promise(resolve => setTimeout(resolve, 150));
     }
-    this.attachedTabs.clear();
-    this.pendingAttachTabs.clear();
-    this.idleDetached.clear();
-    this.failedAttachTabs.clear();
-    const attempted = [...this.owned];
-    const closedIds = [];
-    const releasedIds = [];
-    const failedIds = [];
-    const replies = await Promise.all(
-      attempted.map(async tabId => ({ tabId, reply: await this.request('chrome.tabs.remove', [tabId]) }))
-    );
-    for (const { tabId, reply } of replies) {
-      if (reply && !reply.error) {
-        closedIds.push(tabId);
-      } else if (/not owned by this client/.test(JSON.stringify(reply?.error))) {
-        releasedIds.push(tabId);
-        this._forgetTab(tabId);
-      } else {
-        failedIds.push(tabId);
-      }
-    }
-    if (this.isOpen())
-      this.socket.close(1000, 'browser_close');
-    await Promise.race([this.closed, new Promise(resolve => setTimeout(resolve, REQUEST_TIMEOUT_MS))]);
-    // Let the relay finish resetting so the next tool call reconnects cleanly.
-    await new Promise(resolve => setTimeout(resolve, 150));
     return {
-      closed: closedIds.length,
+      closed: ids.closed.length,
       attempted,
-      closedIds,
-      releasedIds,
-      failedIds,
+      closedIds: ids.closed,
+      releasedIds: ids.released,
+      failedIds: ids.failed,
+      stillConnected,
     };
   }
 }
 
 async function closeAgentTabs() {
-  const live = [...sessions];
+  // A page that is still connecting has not reported its tab yet. Disconnecting now would strand it,
+  // so give the attempt up instead: its tab is closed as soon as Chrome reports it.
+  for (const relayPath of [...connects.keys()])
+    void connectHooks.abandon(relayPath);
+  const live = [...sessions].filter(session => !connects.has(session.relayPath));
   const liveBroker = [...brokerSessions];
   const attempted = [];
   const closedIds = [];
   const releasedIds = [];
   const failedIds = [];
+  let stillConnected = false;
   for (const session of live) {
     const res = await session.closeTabs();
+    stillConnected = stillConnected || res.stillConnected;
     attempted.push(...res.attempted);
     closedIds.push(...res.closedIds);
     releasedIds.push(...res.releasedIds);
@@ -677,13 +823,41 @@ async function closeAgentTabs() {
     brokerSessions.delete(handle);
     try { await handle.browser.close(); } catch {}
   }
+  if (!stillConnected)
+    acted = false;
   return {
     closed: closedIds.length,
     attempted,
     closedIds,
     releasedIds,
     failedIds,
+    stillConnected,
+    stillConnecting: connects.size > 0,
     connected: live.length > 0 || liveBroker.length > 0,
+  };
+}
+
+// The session is ending: close tabs nothing was opened in, including one still connecting.
+async function retireUnusedTabs() {
+  retiring = true;
+  const closing = [...connects.values()].map(connect => connect.done);
+  for (const session of [...sessions]) {
+    closing.push(...[...session.createRequests.values()].map(create => create.done));
+    if (connects.has(session.relayPath))
+      closing.push(session.discardIfUnwanted());
+    else if (toolsReported && !acted)
+      closing.push(session.closeUnused());
+  }
+  await Promise.all(closing);
+  return { retired: true };
+}
+
+// The engine exits as soon as stdin closes. Give the cleanup a bounded moment to finish first.
+function holdExit(work) {
+  const exit = process.exit;
+  const limit = new Promise(resolve => setTimeout(resolve, pendingTabs() ? EXIT_HOLD_CONNECTING_MS : EXIT_HOLD_MS));
+  process.exit = code => {
+    void Promise.race([work.catch(() => {}), limit]).then(() => exit.call(process, code));
   };
 }
 
@@ -751,6 +925,8 @@ async function createBrokerBrowser({ playwright, executablePath, customUserDataD
 
 function installSocketHook() {
   globalThis.__mclCreateBrowser = createBrokerBrowser;
+  globalThis.__mclConnects = connectHooks;
+  globalThis.__mclToolCalled = toolCalled;
   const coreLib = process.env.AGENT_CHROME_CORE_LIB;
   if (!coreLib)
     throw new Error('AGENT_CHROME_CORE_LIB is not set');
@@ -762,8 +938,9 @@ function installSocketHook() {
   WebSocketServer.prototype.emit = function(event, socket, request, ...rest) {
     if (event === 'connection') {
       try {
-        if (String((request && request.url) || '').startsWith('/extension/'))
-          new ExtensionSession(socket);
+        const relayPath = String((request && request.url) || '').split('?')[0];
+        if (relayPath.startsWith('/extension/'))
+          new ExtensionSession(socket, { relayPath });
       } catch (error) {
         warn(`could not watch extension connection: ${error && error.message}`);
       }
@@ -795,6 +972,19 @@ if (require.main !== module && process.env.AGENT_CHROME_JANITOR_TEST !== '1') {
         error => ({ reattached: 0, connected: false, error: String(error && error.message) })
       ).then(notifyStatus);
     });
+    process.on('SIGWINCH', () => {
+      notifyStatus({ retiring: pendingTabs() });  // serialized-mcp.py waits longer while a tab is still opening
+      retireUnusedTabs().then(
+        result => result,
+        error => ({ retired: false, error: String(error && error.message) })
+      ).then(notifyStatus);
+    });
+    // If serialized-mcp.py was killed, stdin closing is the only notice. Otherwise it signalled first
+    // and has already waited as long as it is going to.
+    process.stdin.once('end', () => {
+      if (!retiring)
+        holdExit(retireUnusedTabs());
+    });
     // serialized-mcp.py sends signals only after this line.
     notifyStatus({ ready: true });
   } catch (error) {
@@ -802,4 +992,5 @@ if (require.main !== module && process.env.AGENT_CHROME_JANITOR_TEST !== '1') {
   }
 }
 
-module.exports = { ExtensionSession, getIdleDetachMs, createBrokerBrowser };
+module.exports = { ExtensionSession, closeAgentTabs, connectHooks, getIdleDetachMs, createBrokerBrowser,
+  retireUnusedTabs, toolCalled };

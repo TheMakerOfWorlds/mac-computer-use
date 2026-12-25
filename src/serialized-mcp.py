@@ -1998,14 +1998,41 @@ def wait_for_response(gen, request_id, event, proc, timeout=None, parent_id=None
 
 def recycle_stuck_backend(proc, gen):
     """Retire and asynchronously reap a hung backend so future calls cleanly reconnect."""
+    # Runs in the background, so a slow Chrome has time to finish connecting and have its blank tab closed.
     with backend_lock:
         if proc is not None and child is proc:
             mark_child_stopped_locked(for_idle=False)
     if proc is not None:
-        threading.Thread(target=reap_proc_once, args=(proc,), daemon=True).start()
+        threading.Thread(target=reap_proc_once, args=(proc, 60.0), daemon=True).start()
 
 
-def reap_proc_once(proc):
+def retire_unused_tabs(proc, timeout):
+    """Have the janitor close blank tabs this backend opened but never used, and stop acting on Chrome.
+
+    The backend is already retired, so nothing else reads its results queue. Do not take
+    janitor_request_lock: its successor may need it while a slow Chrome finishes connecting here.
+    """
+    ready, results = getattr(proc, "_janitor", (None, None))
+    if ready is None or not ready.is_set() or proc.poll() is not None:
+        return
+    try:
+        os.kill(proc.pid, signal.SIGWINCH)
+    except OSError:
+        return
+    started = time.monotonic()
+    deadline = started + min(2.0, timeout)
+    while proc.poll() is None and time.monotonic() < deadline:
+        try:
+            status = results.get(timeout=min(0.5, max(0.01, deadline - time.monotonic())))
+        except queue.Empty:
+            continue
+        if "retired" in status:
+            return
+        if status.get("retiring"):  # a tab is still opening; it can only be closed once Chrome reports it
+            deadline = started + timeout
+
+
+def reap_proc_once(proc, retire_timeout=3.0):
     """Ensure a Popen has its stdin closed and is reaped with bounded terminate->kill at most once."""
     if proc is None:
         return
@@ -2013,6 +2040,7 @@ def reap_proc_once(proc):
         if getattr(proc, "_serializer_reaping", False):
             return
         proc._serializer_reaping = True
+    retire_unused_tabs(proc, retire_timeout)
     terminate_proc_cleanly(proc)
 
 
@@ -2204,10 +2232,10 @@ def request_janitor(target, request_id, operation, timeout=10):
 
 
 def close_agent_tabs(proc, request_id):
-    """Answer browser_close through the janitor; None means use the stock tool."""
+    """Answer browser_close through the janitor. Returns (reply, still_connected); no reply means use the stock tool."""
     status = request_janitor(proc, request_id, "closed")
     if status is None:
-        return None
+        return None, False
     if status.get("error"):
         raise RuntimeError("Tab cleanup outcome unknown. Inspect the tabs before repeating browser_close.")
     attempted = status.get("attempted") or []
@@ -2216,11 +2244,14 @@ def close_agent_tabs(proc, request_id):
     failed_ids = status.get("failedIds") or []
     closed = int(status.get("closed", len(closed_ids)))
     is_error = False
+    # A tab that would not close stays reachable only through this connection, so the janitor keeps it.
+    still_connected = status.get("stillConnected") is True
     if failed_ids or released_ids:
         is_error = True
         text = (
             f"Partial browser_close: closed {len(closed_ids)} of {len(attempted)} tab(s) "
-            f"(closed: {closed_ids}, failed: {failed_ids}, released without confirming closure: {released_ids}). Disconnected."
+            f"(closed: {closed_ids}, failed: {failed_ids}, released without confirming closure: {released_ids}). "
+            + ("Still connected to the rest: call browser_close again to close them." if still_connected else "Disconnected.")
         )
     elif not status.get("connected"):
         text = "No browser connection was open in this session, so there was nothing to close."
@@ -2232,6 +2263,10 @@ def close_agent_tabs(proc, request_id):
         )
     else:
         text = "None of the tabs you opened were still open. Disconnected."
+    if status.get("stillConnecting"):
+        if not status.get("connected"):
+            text = "No browser connection was open in this session."
+        text += " An earlier connection attempt has not finished; its blank tab closes by itself once Chrome responds."
     result = {"content": [{"type": "text", "text": text}]}
     if is_error:
         result["isError"] = True
@@ -2239,7 +2274,7 @@ def close_agent_tabs(proc, request_id):
         "jsonrpc": "2.0",
         "id": request_id,
         "result": result,
-    })
+    }), still_connected
 
 
 def send_and_wait(proc, gen, request_id, line, timeout=None, parent_id=None):
@@ -2323,6 +2358,7 @@ def ensure_backend(fetch_tools=True):
             pass_fds=pass_fds,
             start_new_session=True,
         )
+        proc._janitor = (j_ready, j_results)
         if j_write is not None:
             os.close(j_write)
             j_write = None
@@ -2424,8 +2460,9 @@ def stop_backend(for_idle=False):
             return False
         mark_child_stopped_locked(for_idle=for_idle)
 
-    # #7: On transport shutdown (EOF/SIGTERM/SIGINT), detach and release only; never close owned tabs.
-    reap_proc_once(proc)
+    # #7: On transport shutdown (EOF/SIGTERM/SIGINT), detach and release only; never close a tab holding a page.
+    # An idle stop can wait for a slow connection's blank tab; the end of the session cannot.
+    reap_proc_once(proc, 60.0 if for_idle else 3.0)
     return True
 
 
@@ -2528,7 +2565,7 @@ def check_action_text(proc, gen, request_id, revision, expected):
 
 
 def handle_tool_call(message, line):
-    global chrome_used_gen, chrome_connected, last_chrome_tabs_section, observed_revision
+    global chrome_used_gen, chrome_connected, chrome_revision, last_chrome_tabs_section, observed_revision
     req_id = message["id"]
     tool_name = (message.get("params") or {}).get("name")
     begin_call()
@@ -2586,12 +2623,14 @@ def handle_tool_call(message, line):
             acquire_flock(lock_file.fileno(), close_mode, lock_label(), deadline=lock_deadline, timeout_total=timeout, request_id=req_id)
             locked_outer = True
             check_cancelled(req_id)
-            response = close_agent_tabs(proc, req_id)
+            response, still_connected = close_agent_tabs(proc, req_id)
             janitor_closed = response is not None
             if response is None:
                 response = send_and_wait(proc, active_gen, req_id, line, timeout=call_timeout)
             with backend_lock:
-                chrome_connected = False
+                chrome_connected = still_connected
+                if still_connected:  # the current tab may have closed, so another one would receive the next action
+                    chrome_revision += 1
                 last_chrome_tabs_section = None
                 if _is_successful_tool_response(response):
                     observed_revision = chrome_revision
