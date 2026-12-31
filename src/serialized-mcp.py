@@ -134,21 +134,23 @@ def bug_to_pr_line():
 
 
 CODE_STEPS = (
-    "Pick text or email if the site offers a choice, then check Messages (`~/plugins/imessage-agent` `search` if it can read them, "
-    "else the Messages app via `peekaboo`), the account's email (email tools or its inbox in Chrome), and Notification Center or "
-    "an on-screen Apple prompt via `peekaboo` (click Allow on the prompt for your sign-in, then read the code). Use only a code "
-    "that arrived after you requested it; allow ~30-60 s and resend once if nothing arrives."
+    "Choose SMS or email. Try desktop `inbox` first if available, then `~/plugins/imessage-agent search` or Messages via "
+    "`peekaboo`, account email via tools or Chrome, and Notification Center or Apple prompts via `peekaboo` "
+    "(Allow your sign-in and read the code). Use only a code that arrived after you requested it. "
+    "Allow 30–60 s, then resend once if missing."
 )
-CODE_ASK = "once you have done what else you can, and say what you tried. Close what you opened."
+CODE_ASK = (
+    "Ask the user only after that or for phone-only steps (authenticator, push, voice). "
+    "Finish other work first, report attempts and close what you opened."
+)
 
-# Full steps for the desktop lanes; Chrome lanes carry a short pointer and get the steps with the code page itself.
+# Chrome gets the full steps only on the first code page for a site.
 CODES_LINE = (
     "Verification codes (text/SMS, iMessage, email, Apple device prompt): get them yourself before asking. "
-    f"{CODE_STEPS} Only after that, or for a phone-only step (authenticator app, push approval, voice call), ask the user, {CODE_ASK}"
+    f"{CODE_STEPS} {CODE_ASK}"
 )
 CODES_SHORT_LINE = (
-    "Verification codes: get them yourself before asking the user (Messages via `~/plugins/imessage-agent` or `peekaboo`, "
-    "the account's email, Apple prompts via `peekaboo`); the note added to a code page lists the steps."
+    "Verification codes — get them yourself before asking. Try desktop `inbox` if available. See the code page note for steps."
 )
 
 PREFER_LANES_LINE = (
@@ -441,7 +443,7 @@ def maybe_annotate_challenge(tool_name, response_line):
             else:
                 notice = (
                     f"[agent-control] {kind} detected on {site}. If the page is asking you for a code, get the code yourself first. "
-                    f"{CODE_STEPS} Ask the user only after that (or for an authenticator app, push approval or voice call), {CODE_ASK}"
+                    f"{CODE_STEPS} {CODE_ASK}"
                 )
         elif challenge_is_stuck(kind, site):
             # The user hears about a CAPTCHA only when it is still there after the agent's own tries.
@@ -1594,6 +1596,9 @@ def compute_fingerprint():
         if os.path.sep in token or token.endswith((".py", ".js", ".cjs", ".mjs")):
             stat_path(token)
 
+    if native:
+        # The optional inbox tool changes the catalog on the next connection.
+        stat_path(os.path.expanduser("~/Library/Preferences/com.mac-control-lanes.app.plist"))
     core_lib = os.environ.get("AGENT_CHROME_CORE_LIB") if chrome else None
     if core_lib:
         stat_path(os.path.join(core_lib, "coreBundle.js"))

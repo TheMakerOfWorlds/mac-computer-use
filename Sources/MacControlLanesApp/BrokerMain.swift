@@ -56,6 +56,7 @@ enum BrokerMain {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let controller = MenuBarController(runtime: runtime, bundleID: identity.bundleID)
+        app.delegate = controller
         DispatchQueue.main.async {
             Task { @MainActor in
                 await runtime.refreshStatus()

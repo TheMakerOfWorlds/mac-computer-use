@@ -40,6 +40,7 @@ extension BrokerDependencies {
 
 @MainActor final class IntegratedMCPToolExecutor: MCPToolExecutorProtocol {
     let role: BrokerRole
+    private let sender = InboxSender()
     let desktop: IntegratedDesktopSessions
     let observer: DesktopObserverService
     let browser: CompactBrowserEngine
@@ -56,7 +57,8 @@ extension BrokerDependencies {
     }
 
     func listTools(context: SessionContext) async -> [MCPToolDefinition] {
-        allowed(context) ? CompactCatalog.tools(for: context.laneKind) : []
+        guard allowed(context) else { return [] }
+        return CompactCatalog.availableTools(for: context.laneKind, inboxTool: role == .host && context.laneKind == .desktop ? LocalInbox.tool : nil)
     }
 
     private func browserContext(_ context: SessionContext) -> SessionContext {
@@ -95,6 +97,23 @@ extension BrokerDependencies {
                 let status = SystemStatusReport(sessionState: report.sessionState, permissions: report.permissions,
                     allowForegroundDefault: context.allowForeground, vm: await vm.listVMs().first ?? report.vm)
                 return .text("\(role.rawValue) · \(report.sessionState.rawValue)", structured: try jsonValue(status))
+            case "inbox":
+                guard role == .host, context.laneKind == .desktop, LocalInbox.tool != nil,
+                      observer.sampleState() == .active,
+                      let op = arguments["op"]?.stringValue else { throw BrokerState.denied }
+                if op == "help" { return .text(LocalInbox.help) }
+                let source = try InboxSource.source(for: op)
+                guard source.enabled else {
+                    return .text("Enable \(source.rawValue) in Mac Control Lanes → Permissions.", isError: true)
+                }
+                if ["imessage", "sms", "email"].contains(op) {
+                    return try sender.submit(arguments, authorized: {
+                        LocalInbox.writable && source.enabled && observer.sampleState() == .active
+                    })
+                }
+                let result = try await LocalInbox.worker.read(arguments, source: source, observer: observer)
+                guard observer.sampleState() == .active, source.enabled else { throw BrokerState.denied }
+                return result
             case "observe": return try await desktop.observe(arguments, context: context)
             case "act": return await desktop.executeAct(arguments: arguments, context: context)
             case "manage": return await desktop.executeManage(arguments: arguments, context: context)

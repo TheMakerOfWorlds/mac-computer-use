@@ -2,6 +2,25 @@ import AppKit
 import MCLContracts
 import SwiftUI
 
+enum ArchiveAccess: String {
+    case connected = "Readable", denied = "Denied", missing = "Missing", unsupported = "Unsupported"
+    case unavailable = "Unavailable"
+
+    var label: String {
+        switch self {
+        case .connected: "Connected"
+        case .denied: "Access needed"
+        case .missing: "No local data"
+        case .unsupported: "Unsupported location"
+        case .unavailable: "Unavailable"
+        }
+    }
+}
+
+enum PermissionsPage: String, CaseIterable {
+    case desktop = "Desktop Control", inbox = "Messages & Mail", optional = "Optional Features"
+}
+
 @MainActor
 final class PermissionsOnboardingModel: ObservableObject {
     @Published private(set) var permissions = PermissionRequester.snapshot()
@@ -11,6 +30,9 @@ final class PermissionsOnboardingModel: ObservableObject {
     @Published private(set) var tabGroups: TabGroupsExtensionStatus?
     @Published private(set) var settingUpTabGroups = false
     @Published private(set) var showAgentCursors: Bool
+    @Published var page: PermissionsPage = LocalInbox.tool == nil ? .desktop : .inbox
+    @Published var checkRevision = 0
+    @Published var requestedDiskAccess = false
     @Published var showAdvanced = false
     @Published var feedback: String?
 
@@ -58,7 +80,7 @@ final class PermissionsOnboardingModel: ObservableObject {
         case .screenRecording:
             feedback = "Opening Screen Recording in System Settings — turn on Mac Control Lanes, then click Restart App."
         case .inputMonitoring:
-            feedback = "Opening Input Monitoring — turn on Mac Control Lanes. If it doesn't appear automatically, click Reveal App below and drag MacControlLanes.app into the list."
+            feedback = "Opening Input Monitoring — turn on Mac Control Lanes. If it doesn't appear automatically, click Reveal App below and drag the selected app into the list."
         case .eventPosting:
             feedback = "Opening Accessibility — Event Posting shares the Accessibility toggle on macOS."
         case .automation:
@@ -67,9 +89,18 @@ final class PermissionsOnboardingModel: ObservableObject {
         update(permissions: PermissionSnapshot(accessibility: .unknown, screenRecording: .unknown, eventSynthesis: .unknown), localCLIPaired: localCLIPaired)
     }
 
+    func enableDiskAccess() {
+        requestedDiskAccess = true
+        Task {
+            if !(await PermissionRequester.shared.openFullDiskAccess()) {
+                feedback = "Open System Settings → Privacy & Security → Full Disk Access."
+            }
+        }
+    }
+
     func revealApp() {
         PermissionRequester.shared.revealAppInFinder()
-        feedback = "MacControlLanes.app is highlighted in Finder — you can drag it right into any System Settings privacy list."
+        feedback = "\(Bundle.main.bundleURL.lastPathComponent) is highlighted in Finder — you can drag it right into any System Settings privacy list."
     }
 
     func refreshTabGroups() async {
@@ -104,21 +135,39 @@ final class PermissionsOnboardingModel: ObservableObject {
 struct PermissionsOnboardingView: View {
     @ObservedObject var model: PermissionsOnboardingModel
 
+    @AppStorage(InboxSource.messages.key) private var messagesEnabled = false
+    @AppStorage(InboxSource.mail.key) private var mailEnabled = false
+    @AppStorage(LocalInbox.writeKey) private var writable = false
+    @State private var archiveStatus: [InboxSource: ArchiveAccess] = [:]
+    @State private var changedSources = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            Picker("Permissions", selection: $model.page) {
+                ForEach(PermissionsPage.allCases, id: \.self) { page in
+                    Text(page.rawValue).tag(page)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
+            .onChange(of: model.page) { model.feedback = nil }
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    requiredSection
-                    optionalSection
-                    if model.screenRecordingChanged {
-                        relaunchBanner
+                    switch model.page {
+                    case .desktop:
+                        requiredSection
+                        if model.screenRecordingChanged { relaunchBanner }
+                        moreDetailsSection
+                    case .inbox:
+                        inboxSection
+                    case .optional:
+                        optionalSection
                     }
-                    if let feedback = model.feedback {
-                        feedbackBanner(feedback)
-                    }
-                    moreDetailsSection
+                    if let feedback = model.feedback { feedbackBanner(feedback) }
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 20)
@@ -141,13 +190,12 @@ struct PermissionsOnboardingView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Mac Control Lanes")
                     .font(.title2.weight(.semibold))
-                Text("Allow your AI assistant to see and use apps on your Mac.")
+                Text("Choose what paired assistants can access on this Mac.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
             Spacer(minLength: 8)
-            statusPill
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 18)
@@ -155,10 +203,13 @@ struct PermissionsOnboardingView: View {
 
     private var requiredSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Required Setup")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
+            HStack {
+                Text("Desktop Control").font(.headline)
+                Spacer()
+                statusPill
+            }
+            Text("These permissions let assistants use app windows. Messages and Mail work independently.")
+                .font(.subheadline).foregroundStyle(.secondary)
 
             permissionRow(
                 step: 1,
@@ -178,12 +229,132 @@ struct PermissionsOnboardingView: View {
         }
     }
 
+    private var enabledSources: [InboxSource] {
+        var sources: [InboxSource] = []
+        if messagesEnabled { sources.append(.messages) }
+        if mailEnabled { sources.append(.mail) }
+        return sources
+    }
+
+    private var inboxSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Messages & Mail").font(.headline)
+                Spacer()
+                Button {
+                    writable.toggle()
+                    changedSources = true
+                } label: {
+                    Label(writable ? "Read & write" : "Read only", systemImage: writable ? "pencil" : "lock.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .foregroundStyle(writable ? Color.black : Color.primary)
+                        .background(writable ? Color.yellow : Color.secondary.opacity(0.15), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(writable ? "Switch to read only" : "Allow sending through enabled sources")
+            }
+            if writable {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Agent can send text messages and emails for you").font(.body.weight(.semibold))
+                    Text("Agents should ask first unless you already authorized the send, including attachments. macOS may ask for Automation access.")
+                        .font(.subheadline)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10).background(Color.yellow.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+            }
+            Text(writable
+                ? "All paired desktop clients can read and send through enabled sources while this Mac is unlocked."
+                : "All paired desktop clients can read enabled sources while this Mac is unlocked. The inbox tool cannot send or change messages.")
+                .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            inboxRow(.messages, enabled: $messagesEnabled, icon: "message.fill",
+                     detail: "List chats and search or read local iMessage and SMS history.")
+            inboxRow(.mail, enabled: $mailEnabled, icon: "envelope.fill",
+                     detail: "Search mailboxes and read downloaded email and attachments.")
+            diskAccessCard
+            if changedSources {
+                Text("Reconnect your AI client to refresh its tools. Restrictions take effect immediately.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var diskAccessCard: some View {
+        let states = enabledSources.compactMap { archiveStatus[$0] }
+        let denied = states.contains(.denied)
+        let connected = states.contains(.connected)
+        let checking = states.count < enabledSources.count
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("Full Disk Access", systemImage: "internaldrive")
+                .font(.body.weight(.semibold))
+            if denied {
+                Text("In System Settings, enable \(Bundle.main.bundleURL.lastPathComponent). If it’s missing, drag the selected app from Finder into the list. Approve the change when macOS asks.")
+                HStack {
+                    Button("Enable Full Disk Access…", action: model.enableDiskAccess)
+                        .buttonStyle(.borderedProminent)
+                    if model.requestedDiskAccess {
+                        Button("Restart App", action: model.relaunch)
+                            .help("Restart if you already granted access and macOS hasn’t restarted the app.")
+                    }
+                }
+            } else if checking {
+                Text("Checking access on this Mac…")
+            } else if connected {
+                Label("Verified on this Mac", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else if enabledSources.isEmpty {
+                Text("Turn on a source to check access. Desktop Control permissions are optional for inbox reads.")
+            }
+            Text("macOS grants access to the entire app. The switches above limit which sources the inbox tool can access.")
+                .foregroundStyle(.secondary)
+        }
+        .font(.subheadline)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.68), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func inboxRow(_ source: InboxSource, enabled: Binding<Bool>, icon: String, detail: String) -> some View {
+        let state = enabled.wrappedValue ? archiveStatus[source] : nil
+        let description = switch state {
+        case .missing: "Open \(source.rawValue) and let it sync to this Mac, then return here."
+        case .unavailable: "Couldn’t open the local archive. Check sync and Command Line Tools, then return here."
+        case .unsupported: "The archive must be in its original location on this Mac."
+        default: detail
+        }
+        return setupRow(title: source.rawValue, icon: icon, tint: source == .messages ? .green : .blue,
+                        description: description, granted: state == .connected) {
+            HStack(spacing: 10) {
+                if enabled.wrappedValue {
+                    if let state {
+                        Label(state.label, systemImage: state == .connected ? "checkmark.circle.fill" : "exclamationmark.circle")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(state == .connected ? Color.green : Color.orange)
+                    } else {
+                        ProgressView().controlSize(.small).accessibilityLabel("Checking access")
+                    }
+                }
+                Toggle(source.rawValue, isOn: enabled).labelsHidden().toggleStyle(.switch)
+            }
+        }
+        .onChange(of: enabled.wrappedValue) {
+            changedSources = true
+            if enabledSources.isEmpty { writable = false }
+        }
+        .task(id: enabled.wrappedValue ? model.checkRevision : -1) {
+            guard enabled.wrappedValue else { archiveStatus[source] = nil; return }
+            let status = await LocalInbox.worker.check(source)
+            if !Task.isCancelled {
+                archiveStatus[source] = ArchiveAccess(rawValue: status) ?? .unavailable
+            }
+        }
+    }
+
     private var optionalSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Optional")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
+            Text("Optional Features").font(.headline)
 
             permissionRow(
                 step: nil,
@@ -359,25 +530,16 @@ struct PermissionsOnboardingView: View {
 
     private var footer: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(model.permissions.requiredPermissionsGranted ? .green : .orange)
-                    .frame(width: 8, height: 8)
-                Text(model.permissions.requiredPermissionsGranted ? "Ready to use" : "Waiting for permissions")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if model.page == .inbox {
+                if !enabledSources.isEmpty {
+                    Button("Check Again") { model.checkRevision += 1 }
+                        .disabled(enabledSources.contains { archiveStatus[$0] == nil })
+                }
+            } else if (model.page == .desktop && !model.permissions.requiredPermissionsGranted) ||
+                        (model.page == .optional && model.permissions.inputMonitoring != .granted) {
+                Button("Reveal App", action: model.revealApp)
             }
-
             Spacer()
-
-            Button("Reveal App", action: model.revealApp)
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-
-            Button("Restart App", action: model.relaunch)
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-
             Button("Done", action: model.dismiss)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -511,9 +673,10 @@ final class PermissionsWindowController: NSWindowController, NSWindowDelegate {
         model.update(permissions: permissions, localCLIPaired: localCLIPaired)
     }
 
-    func setUpTabGroups() { model.setUpTabGroups() }
+    func setUpTabGroups() { model.page = .optional; model.setUpTabGroups() }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        model.checkRevision += 1
         tabGroupsTask?.cancel()
         tabGroupsTask = Task { [model] in await model.refreshTabGroups() }
     }

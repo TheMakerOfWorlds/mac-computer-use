@@ -116,7 +116,7 @@ def contents(app, arch, vm, mode):
         binaries.append("Contents/Helpers/lanes-vm")
     binaries += [GUARDIAN, AUTHPLUGIN]
     nested = [GUARDIAN_APP, AUTHPLUGIN_BUNDLE]
-    expected = set(binaries + [login, "Contents/Info.plist", "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources"] +
+    expected = set(binaries + [login, "Contents/Resources/inbox.py", "Contents/Info.plist", "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources"] +
                    [f"{item}/Contents/{leaf}" for item in nested for leaf in ("Info.plist", "_CodeSignature/CodeResources")])
     expected.update(f"{TAB_GROUPS}/{name}" for name in TAB_GROUP_FILES)
     if mode == "release" and (app / "Contents/CodeResources").exists():

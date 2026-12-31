@@ -203,6 +203,16 @@ final class PermissionRequester {
         return NSWorkspace.shared.open(url)
     }
 
+    func openFullDiskAccess() async -> Bool {
+        guard !Self.isTestHarness,
+              let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        else { return false }
+        revealAppInFinder()
+        // Let Finder select this exact build before Settings takes focus.
+        try? await Task.sleep(for: .milliseconds(300))
+        return NSWorkspace.shared.open(url)
+    }
+
     func revealAppInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
@@ -236,7 +246,7 @@ final class PermissionRequester {
 
         let helper = Process()
         helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-        helper.arguments = ["-c", "sleep 0.6 && /usr/bin/open \"$1\"", "--", bundleURL.path]
+        helper.arguments = ["-c", "sleep 0.6 && /usr/bin/open --env MCL_SHOW_PERMISSIONS=1 \"$1\"", "--", bundleURL.path]
         try? helper.run()
         NSApp.terminate(nil)
     }
@@ -274,9 +284,13 @@ final class PermissionRequester {
     }
 
     private static var isTestHarness: Bool {
-        CommandLine.arguments.contains("--self-test")
-            || ProcessInfo.processInfo.environment["MCL_STATE_DIR"] != nil
-            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let env = ProcessInfo.processInfo.environment
+        if CommandLine.arguments.contains("--self-test") || env["XCTestConfigurationFilePath"] != nil { return true }
+        guard let state = env["MCL_STATE_DIR"] else { return false }
+        // A side-by-side app can declare its own state directory in the signed
+        // bundle. External overrides still suppress prompts in test launches.
+        let launch = Bundle.main.object(forInfoDictionaryKey: "LSEnvironment") as? [String: String]
+        return launch?["MCL_STATE_DIR"] != state
     }
 
     private func startScreenRecordingRegistrationProbe() {

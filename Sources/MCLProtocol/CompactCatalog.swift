@@ -83,6 +83,48 @@ public enum CompactCatalog {
                 "idleSec": integer, "bundleId": text, "permission": choices("accessibility screenRecording eventSynthesis")], "kind")])
     ]
 
+    // Optional host capability. Keep disabled sessions and other lanes unchanged.
+    private static func inboxTool(messages: Bool, mail: Bool, write: Bool = false) -> MCPToolDefinition {
+        var ops = "help"
+        var fields = ["id": integer, "q": text, "limit": integer, "offset": integer]
+        if messages { ops += " chats texts text" }
+        if mail {
+            ops += " boxes mail thread read files"
+            fields["part"] = integer
+        }
+        let label = messages ? (mail ? "iMessage/SMS and Mail" : "iMessage/SMS") : "Apple Mail"
+        var note = "Search/read local " + label
+        if write {
+            note = label + ". Ask before sending unless user authorized. Confirm approved=true."
+            fields["to"] = text
+            fields["body"] = text
+            fields["approved"] = flag
+            if messages { ops += " imessage sms" }
+            if mail {
+                ops += " email"
+                fields["subject"] = text
+                fields["from"] = text
+                fields["files"] = array(text, 1...10)
+            }
+        }
+        fields["op"] = choices(ops)
+        return tool("inbox", note, fields, "op")
+    }
+
+    public static let messagesInbox = inboxTool(messages: true, mail: false)
+    public static let mailInbox = inboxTool(messages: false, mail: true)
+    public static let inbox = inboxTool(messages: true, mail: true)
+    public static let writableMessages = inboxTool(messages: true, mail: false, write: true)
+    public static let writableMail = inboxTool(messages: false, mail: true, write: true)
+    public static let writableInbox = inboxTool(messages: true, mail: true, write: true)
+    public static let inboxVariants = [inbox, messagesInbox, mailInbox, writableMessages, writableMail, writableInbox]
+
+    public static func availableTools(for lane: LaneKind, inboxTool: MCPToolDefinition?) -> [MCPToolDefinition] {
+        let base = tools(for: lane)
+        guard lane == .desktop, let inboxTool, inboxVariants.contains(inboxTool) else { return base }
+        return base + [inboxTool]
+    }
+
     private static let browser: [MCPToolDefinition] = [
         tool("browser_tabs", "Manage tabs without activation", ["action": choices("list new select close"),
             "tab": text, "url": text], "action"),

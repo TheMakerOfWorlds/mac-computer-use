@@ -4,7 +4,7 @@ import Observation
 import ServiceManagement
 
 @MainActor
-final class MenuBarController: NSObject, NSMenuDelegate {
+final class MenuBarController: NSObject, NSMenuDelegate, NSApplicationDelegate {
     private let runtime: BrokerRuntime
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu(title: "Mac Control Lanes")
@@ -46,6 +46,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         setupItem = action(in: menu, "Setup & Permissions…", #selector(showPermissions), symbol: "checkmark.shield")
+        let share = action(in: menu, "Share on GitHub", #selector(openRepository), symbol: "square.and.arrow.up")
+        share.toolTip = "Open the project on GitHub to share its link"
         pause = action(in: menu, "Pause Control", #selector(togglePause), symbol: "pause.circle")
         loginItem = action(in: menu, "Start at Login", #selector(toggleLogin), symbol: "arrow.clockwise.circle")
         cursorToggle = action(in: menu, "Show Agent Cursors", #selector(toggleAgentCursors), symbol: "cursorarrow.motionlines")
@@ -95,9 +97,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             stateText = "Paused"
         } else if needsSetup {
             let left = perms.requiredRemainingCount
-            stateText = "Setup Needed (\(left) \(left == 1 ? "permission" : "permissions") left)"
+            stateText = "Desktop Control (\(left) \(left == 1 ? "permission" : "permissions") left)"
         } else {
-            stateText = "Ready"
+            stateText = "Desktop Control Ready"
         }
 
         item.button?.image = statusImage(paused: snapshot.isPaused, needsSetup: needsSetup)
@@ -108,7 +110,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             symbol: snapshot.isPaused ? "pause.circle.fill" : (needsSetup ? "exclamationmark.triangle" : "checkmark.circle.fill"),
             description: stateText)
 
-        setupItem.title = needsSetup ? "Finish Setup & Permissions…" : "Permissions…"
+        setupItem.title = "Permissions…"
         setupItem.image = menuImage(symbol: needsSetup ? "exclamationmark.shield" : "checkmark.shield", description: setupItem.title)
 
         pause.title = snapshot.isPaused ? "Resume Control" : "Pause Control"
@@ -118,7 +120,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         sessions.title = "Active sessions: \(snapshot.activeSessions) · Paired clients: \(snapshot.pairedClients)"
         gui.title = "Desktop session: \(snapshot.sessionState.rawValue)"
         let count = [snapshot.permissions.accessibility, snapshot.permissions.eventSynthesis, snapshot.permissions.screenRecording].filter { $0 == .granted }.count
-        grants.title = "System grants: \(count)/3"
+        grants.title = "Desktop grants: \(count)/3"
         vm.title = "VM lane: \(snapshot.vm.rawValue.replacingOccurrences(of: "_", with: " "))"
 
         pair.isEnabled = !snapshot.isPaused
@@ -273,6 +275,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         do { try runtime.state.setPaused(!runtime.state.snapshot().isPaused) } catch { storageAlert() }
     }
 
+    @objc private func openRepository() {
+        guard let url = URL(string: "https://github.com/TheMakerOfWorlds/mac-computer-use") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     @objc private func showPermissions() {
         onboarding.present(
             permissions: runtime.state.snapshot().permissions,
@@ -281,7 +288,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         pollWhileVisible()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPermissions()
+        return false
+    }
+
     func presentOnboardingIfNeeded() {
+        if ProcessInfo.processInfo.environment["MCL_SHOW_PERMISSIONS"] == "1" {
+            showPermissions()
+            return
+        }
         guard ProcessInfo.processInfo.environment["MCL_STATE_DIR"] == nil else { return }
         guard !PermissionRequester.snapshot().requiredPermissionsGranted else { return }
         showPermissions()

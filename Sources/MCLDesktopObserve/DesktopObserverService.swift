@@ -128,7 +128,8 @@ public actor DesktopObserverService: DesktopObserverProtocol {
         }
     }
 
-    private nonisolated func sampleState() -> GUISessionState {
+    // Archive reads need the lock check without probing unrelated AX and screen permissions.
+    public nonisolated func sampleState() -> GUISessionState {
         let state = oracle.currentState()
         if state != .active { sessionEpoch.wrappingAdd(1, ordering: .relaxed) }
         return state
