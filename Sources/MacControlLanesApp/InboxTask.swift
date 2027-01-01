@@ -28,27 +28,34 @@ enum InboxTask {
         case uncertain
     }
 
-    private final class Flag: Sendable { let value = Atomic(false) }
+    /// Cancelling and submitting settle here exactly once, so a cancelled send is never released.
+    private final class Gate: Sendable {
+        private let state = Atomic(0) // 0 pending, 1 cancelled, 2 released
+        var cancelled: Bool { state.load(ordering: .sequentiallyConsistent) == 1 }
+        func cancel() { _ = state.compareExchange(expected: 0, desired: 1, ordering: .sequentiallyConsistent) }
+        func release() -> Bool { state.compareExchange(expected: 0, desired: 2, ordering: .sequentiallyConsistent).exchanged }
+    }
+
+    /// False once the requesting client has gone away entirely. A client that only finished writing still counts.
+    @TaskLocal static var clientConnected: @Sendable () -> Bool = { true }
 
     // MARK: Broker side
 
     static func run(_ job: Job, executable: URL? = Bundle.main.executableURL, arguments: [String] = [flag],
                     prepare: TimeInterval, finish: TimeInterval = 45,
                     authorized: @escaping @Sendable () -> Bool) async -> Outcome {
-        let cancelled = Flag()
+        let gate = Gate()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(returning: supervise(job, executable, arguments, prepare, finish) {
-                        !cancelled.value.load(ordering: .relaxed) && authorized()
-                    })
+                    continuation.resume(returning: supervise(job, executable, arguments, prepare, finish, gate, authorized))
                 }
             }
-        } onCancel: { cancelled.value.store(true, ordering: .relaxed) }
+        } onCancel: { gate.cancel() }
     }
 
     private static func supervise(_ job: Job, _ executable: URL?, _ arguments: [String], _ prepare: TimeInterval,
-                                  _ finish: TimeInterval, _ authorized: () -> Bool) -> Outcome {
+                                  _ finish: TimeInterval, _ gate: Gate, _ authorized: () -> Bool) -> Outcome {
         func stopped(_ reason: String) -> Outcome { .failed(.text(reason, isError: true)) }
         let process = Process(), input = Pipe(), output = Pipe()
         process.executableURL = executable
@@ -65,6 +72,7 @@ enum InboxTask {
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
             sent.wait()
             try? writer.close()
+            try? output.fileHandleForReading.close()
         }
         // A child that stops reading must not block this loop. Killing it ends the write.
         DispatchQueue.global(qos: .userInitiated).async { [payload] in
@@ -73,14 +81,17 @@ enum InboxTask {
         }
 
         func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+        let withdrawn = "Stopped. Access changed, the client left or the request was cancelled."
+        let late = job.document == nil ? "Not sent. Timed out. Check for a macOS Automation prompt, then try again."
+            : "This attachment took too long to preview."
         var deadline = now() + prepare, released = false
         var frame = Data(), buffer = [UInt8](repeating: 0, count: 65536)
         while true {
             // Until release, turning a switch off, locking the screen or cancelling ends the work.
-            guard released || authorized() else { return stopped("Stopped. Access changed or the request was cancelled.") }
+            guard released || (authorized() && !gate.cancelled) else { return stopped(withdrawn) }
             let remaining = deadline - now()
             guard remaining > 0 else {
-                return released ? .uncertain : stopped("Timed out. Check for a macOS Automation prompt, then try again.")
+                return released ? .uncertain : stopped(late)
             }
             var descriptor = pollfd(fd: reader, events: Int16(POLLIN), revents: 0)
             let ready = poll(&descriptor, 1, Int32(min(remaining, 0.2) * 1000) + 1)
@@ -90,8 +101,10 @@ enum InboxTask {
             guard count > 0, frame.count + count <= 4 * 1024 * 1024 else {
                 return released ? .uncertain : stopped("Inbox helper stopped early.")
             }
+            // Look only at new bytes. Pipes can be tiny, and a preview can be megabytes.
+            let newline = buffer[..<count].firstIndex(of: 10).map { frame.count + $0 }
             frame.append(contentsOf: buffer.prefix(count))
-            guard let end = frame.firstIndex(of: 10) else { continue }
+            guard let end = newline else { continue }
             guard let reply = try? JSONDecoder().decode(Reply.self, from: frame[..<end]) else {
                 return released ? .uncertain : stopped("Inbox helper stopped early.")
             }
@@ -100,7 +113,9 @@ enum InboxTask {
             case (.done, let result?): return .done(result)
             case (.failed, let result?) where !released: return .failed(result)
             case (.ready, _) where !released:
-                guard authorized() else { continue }
+                guard authorized() else { return stopped(withdrawn) }
+                guard now() < deadline else { return stopped(late) }
+                guard gate.release() else { return stopped(withdrawn) }
                 released = true
                 deadline = now() + finish
                 guard (try? writer.write(contentsOf: Data("go\n".utf8))) != nil else { return .uncertain }

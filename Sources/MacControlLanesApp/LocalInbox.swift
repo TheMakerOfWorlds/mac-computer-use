@@ -143,6 +143,7 @@ final class InboxConnection {
 
     deinit {
         try? input.fileHandleForWriting.close()
+        try? output.fileHandleForReading.close()
         if process.isRunning { process.terminate() }
     }
 

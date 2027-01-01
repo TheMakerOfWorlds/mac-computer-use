@@ -197,7 +197,11 @@ class NativeDesktopTest(unittest.TestCase):
             "    req = json.loads(line)\n"
             "    if 'id' not in req: continue\n"
             "    res = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'n', 'version': '1'}}\n"
-            "    if req['method'] == 'tools/list': res = {'tools': [{'name': 'observe', 'inputSchema': {'type': 'object'}}]}\n"
+            "    if req['method'] == 'tools/list':\n"
+            "        import os, plistlib\n"
+            "        late = os.environ.get('MCL_TEST_LATE_SWITCH')\n"
+            "        if late: open(late, 'wb').write(plistlib.dumps({'inbox.read.Mail': True}))\n"
+            "        res = {'tools': [{'name': 'inbox' if late else 'observe', 'inputSchema': {'type': 'object'}}]}\n"
             "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
         )
         cache = self.home / "cache"
@@ -218,6 +222,12 @@ class NativeDesktopTest(unittest.TestCase):
         self.assertEqual(fingerprint(showAgentCursors=True, inbox_read_Mail=False), off)
         self.assertNotEqual(fingerprint(inbox_read_Messages=True), off)
         self.assertEqual(fingerprint(showAgentCursors=False), off)
+        # A switch turned on while the list was being fetched must not be stored as the "off" list.
+        for entry in cache.glob("*.json"):
+            entry.unlink()
+        env["MCL_TEST_LATE_SWITCH"] = str(preferences)
+        with self.assertRaises(StopIteration):
+            fingerprint()
 
     def test_lane_description_mentions_the_app(self):
         with patch.object(client_sync, "peekaboo_installed", return_value=True):

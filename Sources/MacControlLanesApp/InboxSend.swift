@@ -14,6 +14,13 @@ struct InboxSend {
     let subject: String
     let files: [String]
 
+    static func isSend(_ args: [String: JSONValue]) -> Bool {
+        ["email", "sms", "imessage"].contains(args["op"]?.stringValue)
+    }
+
+    /// The request with every attachment named by its real path.
+    let arguments: [String: JSONValue]
+
     init(_ args: [String: JSONValue]) throws {
         try SchemaValidator.validate(name: "inbox", arguments: args, lane: .desktop)
         guard let op = args["op"]?.stringValue, ["email", "sms", "imessage"].contains(op),
@@ -50,6 +57,9 @@ struct InboxSend {
             resolved.append(real)
         }
         files = resolved
+        var arguments = args
+        if !resolved.isEmpty { arguments["files"] = .array(resolved.map(JSONValue.string)) }
+        self.arguments = arguments
     }
 
     static func isMessageStore(_ real: String, home: String) -> Bool {
@@ -134,7 +144,7 @@ struct InboxSend {
         switch call("prepare", script) {
         case .accepted: nil
         case .denied: .text("Not sent. Automation denied. Check Privacy & Security → Automation.", isError: true)
-        case .failed: .text("Not sent. \(op == "email" ? "Mail" : "Messages") could not prepare it. Check the account, address and files.", isError: true)
+        case .failed: .text("Not sent. \(op == "email" ? "Mail" : "Messages") could not prepare it. Check the account, address and files.\(op == "email" ? " A draft may remain." : "")", isError: true)
         }
     }
 
@@ -175,7 +185,8 @@ struct InboxSend {
                 deliver: Deliver = { await InboxTask.run(.init(send: $0), prepare: 75, authorized: $1) },
                 authorized: @escaping @Sendable () -> Bool) async throws -> MCPCallResult {
         guard !Task.isCancelled, authorized() else { throw BrokerState.denied }
-        _ = try InboxSend(args)
+        // File checks can stall on a slow volume, so they stay off the main actor.
+        let args = try await Task.detached { try InboxSend(args).arguments }.value
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let key = SHA256.hash(data: try encoder.encode(args))

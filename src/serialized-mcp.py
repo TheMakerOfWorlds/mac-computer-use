@@ -1711,6 +1711,8 @@ def save_cache(init_result, tools_result, req_proto=None):
         "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     cache = data
+    if native and inbox_switches() != starting_switches:
+        return  # this list may belong to other switches than its fingerprint says
     try:
         os.makedirs(cache_root, mode=0o700, exist_ok=True)
         temp = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -2908,6 +2910,7 @@ if chrome:
     import chrome_actions
     journal = chrome_actions.Journal(lock_name)
 cache_path = os.path.join(cache_root, f"{safe_lock}-{mode_tag}.json")
+starting_switches = inbox_switches() if native else None
 current_fingerprint = compute_fingerprint()
 cache = load_cache()
 

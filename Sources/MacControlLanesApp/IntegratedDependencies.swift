@@ -106,9 +106,10 @@ extension BrokerDependencies {
                 guard source.enabled else {
                     return .text("Enable \(source.rawValue) in Mac Control Lanes → Permissions.", isError: true)
                 }
-                if ["imessage", "sms", "email"].contains(op) {
+                if InboxSend.isSend(arguments) {
+                    let connected = InboxTask.clientConnected
                     return try await sender.submit(arguments) { [observer] in
-                        LocalInbox.writable && source.enabled && observer.sampleState() == .active
+                        connected() && LocalInbox.writable && source.enabled && observer.sampleState() == .active
                     }
                 }
                 let result = try await LocalInbox.worker.read(arguments, source: source, observer: observer)
