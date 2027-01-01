@@ -12,26 +12,29 @@ public struct MCPStdioServer: Sendable {
     private let context: SessionContext
     private let handler: Handler
     private let methods: [String: MethodHandler]
-    private let available: @Sendable () async -> Set<String>
+    private let available: @Sendable () async -> [MCPToolDefinition]
 
     public init(context: SessionContext, executor: any MCPToolExecutorProtocol, methods: [String: MethodHandler] = [:]) {
         self.context = context
         self.methods = methods
         handler = { await executor.callTool(name: $0, arguments: $1, context: $2) }
-        available = { Set(await executor.listTools(context: context).map(\.name)) }
+        available = { await executor.listTools(context: context) }
     }
 
     public init(context: SessionContext, methods: [String: MethodHandler] = [:], handler: @escaping Handler) {
         self.context = context
         self.methods = methods
         self.handler = handler
-        available = { Set(CompactCatalog.tools(for: context.laneKind).map(\.name)) }
+        available = { CompactCatalog.tools(for: context.laneKind) }
     }
 
     public func run(read: Read, write: @escaping Write) async throws {
         guard context.surface == .compact else { throw MCLError(code: .unsupported, message: "Use the compatibility endpoint for this surface.") }
-        let names = await available()
-        let session = RPCSession(context: context, tools: CompactCatalog.tools(for: context.laneKind).filter { names.contains($0.name) }, handler: handler, methods: methods, output: RPCOutput(write: write))
+        let offered = await available()
+        let names = Set(offered.map(\.name))
+        let catalog = CompactCatalog.availableTools(for: context.laneKind, inboxTool: offered.first { $0.name == "inbox" })
+        let session = RPCSession(context: context, tools: catalog.filter { names.contains($0.name) },
+                                 handler: handler, methods: methods, output: RPCOutput(write: write))
         do {
             try await withTaskCancellationHandler {
                 try Task.checkCancellation()
@@ -280,13 +283,13 @@ private actor RPCSession {
                 try await output.fault(-32602, "Expected tool name and object arguments", id: id); return
             }
             let rawArguments = params["arguments"]?.objectValue ?? [:]
-            guard tools.contains(where: { $0.name == name }) else {
+            guard let tool = tools.first(where: { $0.name == name }) else {
                 try await output.fault(-32602, "Unknown tool for this lane", id: id); return
             }
             let arguments: [String: JSONValue]
             do {
                 arguments = try DesktopArgumentNormalizer.normalize(tool: name, arguments: rawArguments)
-                try SchemaValidator.validate(name: name, arguments: arguments, lane: context.laneKind)
+                try SchemaValidator.validate(tool: tool, arguments: arguments)
             } catch let error as MCLError {
                 try await output.result(MCPCallResult.error(error), id: id); return
             }

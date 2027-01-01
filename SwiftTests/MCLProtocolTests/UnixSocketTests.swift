@@ -39,7 +39,10 @@ import Testing
         let client = try await UnixSocketClient.connect(path: path, clientID: "client", token: token)
         let accepted = try await acceptance
         #expect(accepted.clientID == "client")
-        client.close(); accepted.close()
+        #expect(accepted.peerConnected)
+        client.close()
+        #expect(!accepted.peerConnected)
+        accepted.close()
     }
 
     @Test func liveListeningSocketRetainsOwnershipOnEADDRINUSE() async throws {

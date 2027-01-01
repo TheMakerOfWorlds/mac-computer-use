@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,46 @@ class NativeDesktopTest(unittest.TestCase):
         self.assertEqual(reply["content"][0]["text"], "ok")
         # The element tree lives in the text; clients that prefer structuredContent would hide it.
         self.assertNotIn("structuredContent", reply)
+
+    def test_only_inbox_switches_refresh_the_cached_tools(self):
+        backend = self.home / "backend.py"
+        backend.write_text(
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    if 'id' not in req: continue\n"
+            "    res = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'n', 'version': '1'}}\n"
+            "    if req['method'] == 'tools/list':\n"
+            "        import os, plistlib\n"
+            "        late = os.environ.get('MCL_TEST_LATE_SWITCH')\n"
+            "        if late: open(late, 'wb').write(plistlib.dumps({'inbox.read.Mail': True}))\n"
+            "        res = {'tools': [{'name': 'inbox' if late else 'observe', 'inputSchema': {'type': 'object'}}]}\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+        )
+        cache = self.home / "cache"
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "TMPDIR": str(self.home),
+               "MCL_LOCK_DIR": str(self.home / "locks"), "MCL_MCP_CACHE_DIR": str(cache)}
+        requests = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n" for i, method, params in
+                           ((1, "initialize", {"protocolVersion": "2025-06-18"}), (2, "tools/list", {})))
+        preferences = self.home / "Library/Preferences/com.mac-control-lanes.app.plist"
+        preferences.parent.mkdir(parents=True, exist_ok=True)
+
+        def fingerprint(**settings):
+            preferences.write_bytes(plistlib.dumps({key.replace("_", "."): value for key, value in settings.items()}))
+            subprocess.run([sys.executable, "-I", str(SRC / "serialized-mcp.py"), "desktop-native", "--native", "--",
+                            sys.executable, "-I", str(backend)], input=requests, capture_output=True, text=True, env=env, timeout=30)
+            return json.loads(next(cache.glob("*.json")).read_text())["fingerprint"]
+
+        off = fingerprint()
+        self.assertEqual(fingerprint(showAgentCursors=True, inbox_read_Mail=False), off)
+        self.assertNotEqual(fingerprint(inbox_read_Messages=True), off)
+        self.assertEqual(fingerprint(showAgentCursors=False), off)
+        # A switch turned on while the list was being fetched must not be stored as the "off" list.
+        for entry in cache.glob("*.json"):
+            entry.unlink()
+        env["MCL_TEST_LATE_SWITCH"] = str(preferences)
+        with self.assertRaises(StopIteration):
+            fingerprint()
 
     def test_lane_description_mentions_the_app(self):
         with patch.object(client_sync, "peekaboo_installed", return_value=True):

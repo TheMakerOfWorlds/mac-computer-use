@@ -28,6 +28,33 @@ private actor SessionLog {
         return await (log.frames, log.calls)
     }
 
+    @Test func optionalInboxDiscoveryAndCall() async throws {
+        struct Enabled: MCPToolExecutorProtocol {
+            func listTools(context: SessionContext) async -> [MCPToolDefinition] {
+                CompactCatalog.availableTools(for: context.laneKind, inboxTool: CompactCatalog.messagesInbox)
+            }
+            func callTool(name: String, arguments: [String: JSONValue], context: SessionContext) async -> MCPCallResult {
+                .text(name == "inbox" && arguments["op"] == .string("help") ? "help returned" : "unexpected")
+            }
+        }
+        let request = #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inbox","arguments":{"op":"help"}}}"#
+        let denied = #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inbox","arguments":{"op":"mail"}}}"#
+        let write = #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"inbox","arguments":{"op":"sms","approved":true,"to":"+12025550198","body":"fixture"}}}"#
+        let data = Data(([initialize, initialized, list, request, denied, write].joined(separator: "\n") + "\n").utf8)
+        let log = SessionLog()
+        let stream = AsyncStream<Data> { continuation in continuation.yield(data); continuation.finish() }
+        let server = MCPStdioServer(context: .init(clientID: "test", laneID: "desktop", laneKind: .desktop), executor: Enabled())
+        try await server.run(read: { for await frame in stream { return frame }; return nil },
+                             write: { await log.write($0) })
+        let frames = try await log.frames.map { try JSONDecoder().decode(JSONValue.self, from: $0) }
+        let inbox = frames.first { $0["id"] == .int(1) }?["result"]?["tools"]?.arrayValue?.last
+        #expect(inbox?["name"] == .string("inbox"))
+        #expect(inbox?["inputSchema"] == CompactCatalog.messagesInbox.inputSchema)
+        #expect(frames.first { $0["id"] == .int(4) }?["result"]?["isError"] == .bool(true))
+        #expect(frames.first { $0["id"] == .int(3) }?["result"]?["isError"] == .bool(true))
+        #expect(frames.first { $0["id"] == .int(2) }?["result"]?["content"]?.arrayValue?.first?["text"] == .string("help returned"))
+    }
+
     @Test func completeInMemoryRoundTripAndWireSizes() async throws {
         for (lane, count) in [(LaneKind.desktop, 6), (.chrome, 9)] {
             let tool = lane == .desktop ? "status" : "browser_close"

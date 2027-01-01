@@ -359,6 +359,8 @@ final class BrokerRuntime {
             pending[key] = Pending(session: session, mutation: mutation, task: task)
             defer { pending.removeValue(forKey: key) }
             let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            // A send may already have left. Hiding its outcome would invite a second one.
+            if name == "inbox", InboxSend.isSend(arguments) { return result }
             _ = try state.authorize(session, mutation: mutation)
             if name == "status", [.desktop, .unified].contains(context.laneKind), !result.isError,
                let structured = result.structuredContent,

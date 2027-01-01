@@ -29,6 +29,41 @@ import Testing
         catch { #expect((error as? MCLError)?.code == code) }
     }
 
+    @Test func inboxIsOptInAndDesktopOnly() throws {
+        for lane in [LaneKind.desktop, .vm, .remote, .chrome, .chromeHeadless, .unified] {
+            let base = CompactCatalog.tools(for: lane)
+            #expect(CompactCatalog.availableTools(for: lane, inboxTool: nil) == base)
+            let enabled = CompactCatalog.availableTools(for: lane, inboxTool: CompactCatalog.inbox)
+            #expect(enabled == (lane == .desktop ? base + [CompactCatalog.inbox] : base))
+            if lane != .desktop {
+                #expect(throws: MCLError.self) {
+                    try SchemaValidator.validate(name: "inbox", arguments: ["op": .string("help")], lane: lane)
+                }
+            }
+        }
+        for op in ["help", "chats", "boxes", "mail", "texts", "text", "thread", "read"] {
+            var fields: Fields = ["op": .string(op)]
+            if ["thread", "text", "read"].contains(op) { fields["id"] = .int(2) }
+            if ["text", "read"].contains(op) { fields["q"] = .string("delivery") }
+            try SchemaValidator.validate(name: "inbox", arguments: fields, lane: .desktop)
+        }
+        try SchemaValidator.validate(name: "inbox", arguments: ["op": .string("files"), "id": .int(4), "part": .int(1)], lane: .desktop)
+        let bad: [Fields] = [
+            ["op": .string("files"), "id": .int(1), "part": .int(0)],
+            ["op": .string("files"), "id": .int(1), "q": .string("no part")],
+            ["op": .string("sms"), "to": .string("+12025550198"), "body": .string("test"), "approved": .bool(false)],
+            ["op": .string("send")], ["op": .string("read")], ["op": .string("mail"), "limit": .int(21)],
+            ["op": .string("texts"), "q": .string(String(repeating: "x", count: 257))],
+            ["op": .string("boxes"), "id": .int(1)], ["op": .string("help"), "path": .string("/")],
+            ["op": .string("thread"), "id": .int(0)], ["op": .string("read"), "id": .int(2), "offset": .int(-1)]
+        ]
+        for fields in bad {
+            #expect(throws: MCLError.self) {
+                try SchemaValidator.validate(name: "inbox", arguments: fields, lane: .desktop)
+            }
+        }
+    }
+
     @Test func rejectsClosedKeysTypesAndMissingFields() {
         Self.reject("unknown", [:]); Self.reject("status", ["verbose": .bool(true)])
         Self.reject("observe", [:]); Self.reject("observe", ["window": .int(5)])

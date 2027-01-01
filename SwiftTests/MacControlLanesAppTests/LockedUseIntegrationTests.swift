@@ -67,6 +67,14 @@ import Testing
             return try #require(Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
         }
         let catalogCount = try count(catalog)
+        for tool in CompactCatalog.inboxVariants {
+            let optional = CompactCatalog.availableTools(for: .desktop, inboxTool: tool)
+            let withInbox = String(decoding: try encoder.encode(optional), as: UTF8.self)
+            let extra = try count(withInbox) - catalogCount
+            print("\(tool.description): +\(extra) o200k_base tokens")
+            let write = tool.inputSchema["properties"]?["approved"] != nil
+            #expect(extra <= (write ? 175 : 100))
+        }
         let catalogWithInstructionsCount = try count(catalog + "\n" + CompactCatalog.instructions)
         print("desktop catalog: \(catalogCount) o200k_base tokens; with instructions: \(catalogWithInstructionsCount)")
         #expect(catalogCount <= 999, "desktop catalog is \(catalogCount) o200k_base tokens")

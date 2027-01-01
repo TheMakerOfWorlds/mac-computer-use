@@ -11,12 +11,54 @@ public enum SchemaValidator {
     private static let identifiers: Set<String> = ["app", "window", "space", "ref", "root", "within", "at", "from", "to", "points", "tab", "since", "cursor", "receipt", "requestID", "foregroundGrant", "resume", "bundleId", "id", "role", "profiles", "site", "chord", "key", "url"]
 
     public static func validate(name: String, arguments: [String: JSONValue], lane: LaneKind = .unified) throws {
-        let arguments = try DesktopArgumentNormalizer.normalize(tool: name, arguments: arguments)
+        if name == "inbox", lane == .desktop {
+            return try validate(tool: CompactCatalog.writableInbox, arguments: arguments)
+        }
         guard let tool = CompactCatalog.tools(for: lane).first(where: { $0.name == name }) else {
             throw invalid("Unknown tool for this lane.")
         }
+        try validate(tool: tool, arguments: arguments)
+    }
+
+    static func validate(tool: MCPToolDefinition, arguments: [String: JSONValue]) throws {
+        let name = tool.name
+        let arguments = try DesktopArgumentNormalizer.normalize(tool: name, arguments: arguments)
         try check(.object(arguments), schema: tool.inputSchema, path: name, root: tool.inputSchema)
         switch name {
+        case "inbox":
+            try matrix(arguments, rules: [
+                "help": ("", ""), "chats": ("", "q limit offset"), "texts": ("", "id q limit offset"),
+                "boxes": ("", "q limit offset"), "mail": ("", "id q limit offset"),
+                "thread": ("id", "limit offset"), "text": ("id", "q offset"), "read": ("id", "q offset"),
+                "files": ("id", "part q limit offset"),
+                "imessage": ("to body approved", ""), "sms": ("to body approved", ""),
+                "email": ("to subject body approved", "from files")
+            ])
+            if arguments["op"] == .string("files") {
+                try bound(arguments["part"], 1...1000, "part")
+                if arguments["part"] == nil && arguments["q"] != nil { throw invalid("Select a part to search.") }
+                if arguments["part"] != nil && arguments["limit"] != nil { throw invalid("limit is for listing files.") }
+            }
+            if arguments["to"] != nil {
+                guard arguments["approved"] == .bool(true) else { throw invalid("Ask first unless user already authorized.") }
+                guard let body = arguments["body"]?.stringValue, body.utf8.count <= 65536,
+                      !body.contains("\0"), body.contains(where: { !$0.isWhitespace }) else { throw invalid("Invalid body.") }
+                if let subject = arguments["subject"]?.stringValue,
+                   subject.utf8.count > 998 || containsProtocolControl(subject) { throw invalid("Invalid subject.") }
+                for key in ["to", "from"] {
+                    if let value = arguments[key]?.stringValue, value.utf8.count > 320 { throw invalid("Address too long.") }
+                }
+                for file in arguments["files"]?.arrayValue ?? [] {
+                    guard let path = file.stringValue, path.hasPrefix("/"), path.utf8.count < 1024,
+                          !containsProtocolControl(path) else { throw invalid("Use absolute local file paths.") }
+                }
+            }
+            try bound(arguments["id"], 1...Int.max, "id")
+            try bound(arguments["limit"], 1...20, "limit")
+            try bound(arguments["offset"], 0...10_000_000, "offset")
+            if let q = arguments["q"]?.stringValue, q.isEmpty || q.utf8.count > 256 || q.contains("\0") {
+                throw invalid("q needs 1...256 bytes without NUL.")
+            }
         case "act":
             let hasReceipt = arguments["receipt"] != nil, hasWindow = arguments["window"] != nil
             guard hasReceipt != hasWindow else { throw invalid("act needs exactly one of receipt or window.") }

@@ -68,10 +68,12 @@ import Synchronization
                     let task = Task {
                         let context = SessionContext(clientID: id.uuidString, laneID: laneID, laneKind: lane, surface: socket.requestedSurface ?? .compact)
                         let server = MCPStdioServer(context: context, executor: connection)
-                        try? await server.run(read: {
-                            guard let message = try await socket.receive() else { return nil }
-                            return try JSONEncoder().encode(message) + Data([10])
-                        }, write: { frame in try await socket.send(JSONDecoder().decode(JSONValue.self, from: frame)) })
+                        try? await InboxTask.$clientConnected.withValue({ socket.peerConnected }) {
+                            try await server.run(read: {
+                                guard let message = try await socket.receive() else { return nil }
+                                return try JSONEncoder().encode(message) + Data([10])
+                            }, write: { frame in try await socket.send(JSONDecoder().decode(JSONValue.self, from: frame)) })
+                        }
                         socket.close()
                         await connection.close()
                         clients.removeValue(forKey: key)

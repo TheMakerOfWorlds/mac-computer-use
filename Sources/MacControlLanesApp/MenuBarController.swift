@@ -46,6 +46,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         setupItem = action(in: menu, "Setup & Permissions…", #selector(showPermissions), symbol: "checkmark.shield")
+        let share = action(in: menu, "Share on GitHub", #selector(openRepository), symbol: "square.and.arrow.up")
+        share.toolTip = "Open the project on GitHub to share its link"
         pause = action(in: menu, "Pause Control", #selector(togglePause), symbol: "pause.circle")
         loginItem = action(in: menu, "Start at Login", #selector(toggleLogin), symbol: "arrow.clockwise.circle")
         cursorToggle = action(in: menu, "Show Agent Cursors", #selector(toggleAgentCursors), symbol: "cursorarrow.motionlines")
@@ -273,6 +275,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         do { try runtime.state.setPaused(!runtime.state.snapshot().isPaused) } catch { storageAlert() }
     }
 
+    @objc private func openRepository() {
+        guard let url = URL(string: "https://github.com/TheMakerOfWorlds/mac-computer-use") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     @objc private func showPermissions() {
         onboarding.present(
             permissions: runtime.state.snapshot().permissions,
@@ -282,6 +289,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func presentOnboardingIfNeeded() {
+        if ProcessInfo.processInfo.environment["MCL_SHOW_PERMISSIONS"] == "1" {
+            showPermissions()
+            return
+        }
         guard ProcessInfo.processInfo.environment["MCL_STATE_DIR"] == nil else { return }
         guard !PermissionRequester.snapshot().requiredPermissionsGranted else { return }
         showPermissions()

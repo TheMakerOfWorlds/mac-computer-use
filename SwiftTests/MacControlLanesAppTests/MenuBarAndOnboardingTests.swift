@@ -35,6 +35,14 @@ struct MenuBarAndOnboardingTests {
                 == "/Applications/MacControlLanes.app/Contents/Library/LaunchAgents/com.mac-control-lanes.app.login.plist")
     }
 
+    @Test func archiveStatusesMatchWorkerResults() {
+        #expect(ArchiveAccess(rawValue: "Readable")?.label == "Connected")
+        #expect(ArchiveAccess(rawValue: "Denied")?.label == "Access needed")
+        #expect(ArchiveAccess(rawValue: "Missing")?.label == "No local data")
+        #expect(ArchiveAccess(rawValue: "Unsupported") != .connected)
+        #expect(ArchiveAccess(rawValue: "Unavailable") != .connected)
+    }
+
     @MainActor
     @Test func permissionsWindowUsesOpaqueNativeTitlebarAndClosesCleanly() throws {
         let controller = PermissionsWindowController()

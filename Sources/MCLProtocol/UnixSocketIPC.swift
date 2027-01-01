@@ -216,6 +216,16 @@ public final class UnixSocketConnection: Sendable {
             } catch { close(); try Task.checkCancellation(); throw error }
         } onCancel: { self.close() }
     }
+    /// False after the peer closes completely. A peer that only shut down its writing side is still connected.
+    public var peerConnected: Bool {
+        (try? fd.use { descriptor in
+            var address = sockaddr_un(), size = socklen_t(MemoryLayout<sockaddr_un>.size)
+            return withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(descriptor, $0, &size) }
+            } == 0
+        }) ?? false
+    }
+
     public func close() { fd.close() }
     deinit { close() }
 }

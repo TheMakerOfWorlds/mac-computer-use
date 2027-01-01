@@ -3,13 +3,14 @@ import Foundation
 import MCLContracts
 
 enum BrokerLaunch: Equatable {
-    case version, selfTest, host, guest(UInt32)
+    case version, selfTest, inboxTask, host, guest(UInt32)
 
     static func parse(_ arguments: [String]) throws -> Self {
         switch arguments {
         case []: return .host
         case ["--version"]: return .version
         case ["--self-test"]: return .selfTest
+        case [InboxTask.flag]: return .inboxTask
         default: break
         }
         var role: BrokerRole?, port: UInt32?

@@ -116,9 +116,12 @@ def contents(app, arch, vm, mode):
         binaries.append("Contents/Helpers/lanes-vm")
     binaries += [GUARDIAN, AUTHPLUGIN]
     nested = [GUARDIAN_APP, AUTHPLUGIN_BUNDLE]
-    expected = set(binaries + [login, "Contents/Info.plist", "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources"] +
+    expected = set(binaries + [login, "Contents/Resources/inbox.py", "Contents/Info.plist", "Contents/Resources/AppIcon.icns", "Contents/_CodeSignature/CodeResources"] +
                    [f"{item}/Contents/{leaf}" for item in nested for leaf in ("Info.plist", "_CodeSignature/CodeResources")])
     expected.update(f"{TAB_GROUPS}/{name}" for name in TAB_GROUP_FILES)
+    shipped = plistlib.loads((app / "Contents/Info.plist").read_bytes()).get("CFBundleShortVersionString", "")
+    if mode == "release" and re.fullmatch(r"2\.0\.[0-3]", shipped) and not (app / "Contents/Resources/inbox.py").exists():
+        expected.remove("Contents/Resources/inbox.py")  # releases before the optional inbox
     if mode == "release" and (app / "Contents/CodeResources").exists():
         expected.add("Contents/CodeResources")
     directories = {str(parent) for item in expected for parent in Path(item).parents}

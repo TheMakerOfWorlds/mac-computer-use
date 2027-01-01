@@ -33,6 +33,7 @@ import fcntl
 import hashlib
 import json
 import os
+import plistlib
 import queue
 import re
 import signal
@@ -1573,6 +1574,16 @@ def validate_incoming_message(raw_line):
     return message, None
 
 
+def inbox_switches():
+    """The app's Messages, Mail and sending switches that are on. Other app settings don't matter here."""
+    try:
+        with open(os.path.expanduser("~/Library/Preferences/com.mac-control-lanes.app.plist"), "rb") as stream:
+            settings = plistlib.load(stream)
+        return [key for key in ("inbox.read.Messages", "inbox.read.Mail", "inbox.allowSending") if settings.get(key)]
+    except Exception:
+        return []
+
+
 def compute_fingerprint():
     """Fast filesystem-only fingerprint of the backend binary/engine."""
     file_entries = []
@@ -1607,6 +1618,10 @@ def compute_fingerprint():
         "chrome_core_lib": core_lib,
         "files": file_entries,
     }
+    switches = inbox_switches() if native else None
+    if switches:
+        # The optional inbox tool changes the catalog on the next connection.
+        payload["inbox"] = switches
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()
 
@@ -1696,6 +1711,8 @@ def save_cache(init_result, tools_result, req_proto=None):
         "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     cache = data
+    if native and inbox_switches() != starting_switches:
+        return  # this list may belong to other switches than its fingerprint says
     try:
         os.makedirs(cache_root, mode=0o700, exist_ok=True)
         temp = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -2893,6 +2910,7 @@ if chrome:
     import chrome_actions
     journal = chrome_actions.Journal(lock_name)
 cache_path = os.path.join(cache_root, f"{safe_lock}-{mode_tag}.json")
+starting_switches = inbox_switches() if native else None
 current_fingerprint = compute_fingerprint()
 cache = load_cache()
 
