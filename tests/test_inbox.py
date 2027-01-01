@@ -69,6 +69,18 @@ class ArchiveTests(unittest.TestCase):
         self.sms.symlink_to(self.mail)
         self.assertEqual(self.query("checkMessages"), "Unsupported")
 
+    def test_mutable_string_archives(self):
+        # Messages archives some bodies as NSMutableAttributedString, whose NSString class
+        # reference byte differs. Prefix captured from NSArchiver on macOS.
+        prefix = (b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x19NSMutableAttributedString\x00"
+                  b"\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85\x92\x84\x84\x84\x0f"
+                  b"NSMutableString\x01\x84\x84\x08NSString\x01\x95\x84\x01+")
+        self.assertEqual(inbox.message_text(None, prefix + b"\x07Gate 12\x86"), "Gate 12")
+        long = "é" * 100
+        self.assertEqual(inbox.message_text(None, prefix + b"\x81\xc8\x00" + long.encode() + b"\x86"), long)
+        for broken in (prefix, prefix + b"\x07Gate", b"NSString\x01", b"NSString\x01\x95\x84\x02+\x01a"):
+            self.assertEqual(inbox.message_text(None, broken), "")
+
     def test_chats_texts(self):
         self.assertEqual(self.query("checkMessages"), "Readable")
         self.assertEqual(self.query("text", id=2, offset=2), "cond")

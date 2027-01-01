@@ -139,9 +139,11 @@ def message_text(text, blob):
     # Read the length-prefixed UTF-8 span without instantiating archived objects.
     if (text and text != "\ufffc") or not blob:
         return text or ""
-    _, marker, data = blob.partition(b"NSString\x01\x94\x84\x01+")
-    if not marker or not data:
+    # The class reference byte is 0x94 for NSString and 0x95 for NSMutableString.
+    _, marker, data = blob.partition(b"NSString\x01")
+    if not marker or data[1:4] != b"\x84\x01+" or len(data) < 5:
         return ""
+    data = data[4:]
     width = {0x81: 2, 0x82: 4}.get(data[0], 0)
     size = int.from_bytes(data[1:1 + width], "little") if width else data[0]
     start = 1 + width
