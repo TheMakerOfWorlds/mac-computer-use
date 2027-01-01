@@ -78,7 +78,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(inbox.message_text(None, prefix + b"\x07Gate 12\x86"), "Gate 12")
         long = "é" * 100
         self.assertEqual(inbox.message_text(None, prefix + b"\x81\xc8\x00" + long.encode() + b"\x86"), long)
-        for broken in (prefix, prefix + b"\x07Gate", b"NSString\x01", b"NSString\x01\x95\x84\x02+\x01a"):
+        for broken in (prefix, prefix + b"\x07Gate", b"NSString\x01", b"NSString\x01\x95\x84\x02+\x01a",
+                       b"NSString\x01\x93\x84\x01+\x01a", prefix + b"\x83" + b"a" * 200):
             self.assertEqual(inbox.message_text(None, broken), "")
 
     def test_chats_texts(self):

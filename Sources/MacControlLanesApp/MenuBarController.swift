@@ -4,7 +4,7 @@ import Observation
 import ServiceManagement
 
 @MainActor
-final class MenuBarController: NSObject, NSMenuDelegate, NSApplicationDelegate {
+final class MenuBarController: NSObject, NSMenuDelegate {
     private let runtime: BrokerRuntime
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu(title: "Mac Control Lanes")
@@ -97,9 +97,9 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSApplicationDelegate {
             stateText = "Paused"
         } else if needsSetup {
             let left = perms.requiredRemainingCount
-            stateText = "Desktop Control (\(left) \(left == 1 ? "permission" : "permissions") left)"
+            stateText = "Setup Needed (\(left) \(left == 1 ? "permission" : "permissions") left)"
         } else {
-            stateText = "Desktop Control Ready"
+            stateText = "Ready"
         }
 
         item.button?.image = statusImage(paused: snapshot.isPaused, needsSetup: needsSetup)
@@ -110,7 +110,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSApplicationDelegate {
             symbol: snapshot.isPaused ? "pause.circle.fill" : (needsSetup ? "exclamationmark.triangle" : "checkmark.circle.fill"),
             description: stateText)
 
-        setupItem.title = "Permissions…"
+        setupItem.title = needsSetup ? "Finish Setup & Permissions…" : "Permissions…"
         setupItem.image = menuImage(symbol: needsSetup ? "exclamationmark.shield" : "checkmark.shield", description: setupItem.title)
 
         pause.title = snapshot.isPaused ? "Resume Control" : "Pause Control"
@@ -120,7 +120,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSApplicationDelegate {
         sessions.title = "Active sessions: \(snapshot.activeSessions) · Paired clients: \(snapshot.pairedClients)"
         gui.title = "Desktop session: \(snapshot.sessionState.rawValue)"
         let count = [snapshot.permissions.accessibility, snapshot.permissions.eventSynthesis, snapshot.permissions.screenRecording].filter { $0 == .granted }.count
-        grants.title = "Desktop grants: \(count)/3"
+        grants.title = "System grants: \(count)/3"
         vm.title = "VM lane: \(snapshot.vm.rawValue.replacingOccurrences(of: "_", with: " "))"
 
         pair.isEnabled = !snapshot.isPaused
@@ -286,11 +286,6 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSApplicationDelegate {
             localCLIPaired: runtime.state.localCLIPaired,
             onPairCLI: { [weak self] in self?.pairLocalCLI() })
         pollWhileVisible()
-    }
-
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showPermissions()
-        return false
     }
 
     func presentOnboardingIfNeeded() {

@@ -44,7 +44,7 @@ enum LocalInbox {
             lines.append("boxes q=path. mail [id=box] q=sender/subject. thread/read/files id=email. files part=N reads attachment (PDF offset=page index).")
         }
         if writable {
-            if messages { lines.append("imessage/sms: to, body.") }
+            if messages { lines.append("imessage/sms: to (+ and country code, or iMessage email), body.") }
             if mail { lines.append("email: to, subject, body, optional from (Mail default), files=[absolute paths].") }
             lines.append("One recipient. approved=true only for user-authorized content and files. Never retry uncertain sends.")
         }
@@ -60,7 +60,8 @@ enum LocalInbox {
 struct InboxReply {
     let ok: Bool
     let message: String
-    var preview: MCPCallResult? = nil
+    /// A PDF or image, decoded later by a disposable child.
+    var document: JSONValue? = nil
 }
 
 actor InboxWorker {
@@ -69,14 +70,24 @@ actor InboxWorker {
         return run(["op": .string("check" + source.rawValue)]).message
     }
 
-    func read(_ fields: [String: JSONValue], source: InboxSource, observer: DesktopObserverService) throws -> MCPCallResult {
+    func read(_ fields: [String: JSONValue], source: InboxSource, observer: DesktopObserverService) async throws -> MCPCallResult {
         try Task.checkCancellation()
         // A request may have waited behind another read. Recheck before touching the archive.
         guard source.enabled, observer.sampleState() == .active else { throw BrokerState.denied }
         let answer = run(fields)
+        var preview: MCPCallResult?
+        if let document = answer.document {
+            let outcome = await InboxTask.run(.init(document: document, fields: fields), prepare: 20) {
+                source.enabled && observer.sampleState() == .active
+            }
+            preview = switch outcome {
+            case .done(let result), .failed(let result): result
+            case .uncertain: .text("Preview unavailable.", isError: true)
+            }
+        }
         try Task.checkCancellation()
         guard source.enabled else { throw BrokerState.denied }
-        return answer.preview ?? .text(answer.message, isError: !answer.ok)
+        return preview ?? .text(answer.message, isError: !answer.ok)
     }
 
     private var connection: InboxConnection?
@@ -162,7 +173,6 @@ final class InboxConnection {
               parts.count == 2, case .bool(let ok) = parts[0] else { throw CocoaError(.fileReadCorruptFile) }
         if case .string(let message) = parts[1] { return InboxReply(ok: ok, message: message) }
         guard ok, attachment else { throw CocoaError(.fileReadCorruptFile) }
-        let result = try InboxAttachment.render(parts[1], fields: fields)
-        return InboxReply(ok: !result.isError, message: "", preview: result)
+        return InboxReply(ok: true, message: "", document: parts[1])
     }
 }

@@ -15,6 +15,8 @@ enum BrokerMain {
             case .selfTest:
                 let result = try await BrokerSelfTest.run(identity: identity)
                 print(String(decoding: try JSONEncoder().encode(result), as: UTF8.self))
+            case .inboxTask:
+                InboxTask.serve()
             case .guest(let port):
                 let runtime = try makeRuntime(identity, role: .guest)
                 try await GuestService.installed.run(port: port, runtime: runtime)
@@ -56,7 +58,6 @@ enum BrokerMain {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let controller = MenuBarController(runtime: runtime, bundleID: identity.bundleID)
-        app.delegate = controller
         DispatchQueue.main.async {
             Task { @MainActor in
                 await runtime.refreshStatus()

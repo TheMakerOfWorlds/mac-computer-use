@@ -11,22 +11,101 @@ import Testing
     private let message: Fields = ["op": .string("sms"), "to": .string("+12025550198"),
                                     "body": .string("Test only"), "approved": .bool(true)]
 
-    @MainActor @Test func rejectsUnapprovedAndDuplicateSends() throws {
-        var calls = 0
+    @MainActor @Test func rejectsUnapprovedAndDuplicateSends() async throws {
+        @MainActor final class Fake { var calls = 0, outcome = InboxTask.Outcome.failed(.text("not sent", isError: true)) }
+        let state = Fake()
         let sender = InboxSender()
-        func fake(_ send: InboxSend) -> MCPCallResult { calls += 1; return .text("mock") }
+        let fake: InboxSender.Deliver = { _, _ in
+            state.calls += 1
+            // An identical request during delivery must be refused, however long delivery takes.
+            let overlap = try? await sender.submit(self.message, deliver: { _, _ in .uncertain }, authorized: { true })
+            #expect(overlap?.isError == true)
+            return state.outcome
+        }
         var request = message
         request.removeValue(forKey: "approved")
-        #expect(throws: MCLError.self) { try sender.submit(request, authorized: { true }, deliver: fake) }
+        await #expect(throws: MCLError.self) { try await sender.submit(request, deliver: fake, authorized: { true }) }
         request["approved"] = .bool(false)
-        #expect(throws: MCLError.self) { try sender.submit(request, authorized: { true }, deliver: fake) }
-        #expect(throws: MCLError.self) { try sender.submit(message, authorized: { false }, deliver: fake) }
-        #expect(calls == 0)
-        let response = try sender.submit(message, authorized: { true }, deliver: fake)
-        #expect(response == .text("mock"))
-        let duplicate = try sender.submit(message, authorized: { true }, deliver: fake)
-        #expect(duplicate.isError)
-        #expect(calls == 1)
+        await #expect(throws: MCLError.self) { try await sender.submit(request, deliver: fake, authorized: { true }) }
+        await #expect(throws: MCLError.self) { try await sender.submit(message, deliver: fake, authorized: { false }) }
+        #expect(state.calls == 0)
+        // A send that never left may be retried. One that may have left may not.
+        #expect(try await sender.submit(message, deliver: fake, authorized: { true }) == .text("not sent", isError: true))
+        state.outcome = .uncertain
+        #expect(try await sender.submit(message, deliver: fake, authorized: { true }) == InboxSend.unconfirmed)
+        #expect(try await sender.submit(message, deliver: fake, authorized: { true }).isError)
+        #expect(state.calls == 2)
+    }
+
+    @Test func recipientsNeedAnInternationalNumber() throws {
+        for bad in ["12345", "2025550198", "+0000000", "+1", "tel:+12025550198"] {
+            var fields = message
+            fields["to"] = .string(bad)
+            #expect(throws: MCLError.self) { try InboxSend(fields) }
+        }
+        #expect(throws: Never.self) { try InboxSend(message) }
+    }
+
+    @Test func attachmentsUseTheRealFileAndNeverMessageStores() throws {
+        let home = "/Users/someone"
+        for path in ["/Library/Messages", "/Library/Messages/chat.db", "/library/MAIL/V10/x.emlx"] {
+            #expect(InboxSend.isMessageStore(home + path, home: home))
+        }
+        for path in ["/Library/Mailboxes/x", "/Documents/Library/Mail/x", "/Downloads/x.pdf"] {
+            #expect(!InboxSend.isMessageStore(home + path, home: home))
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("real"), alias = root.appendingPathComponent("alias")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        try Data("x".utf8).write(to: folder.appendingPathComponent("a.txt"))
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link.txt"),
+                                                   withDestinationURL: folder.appendingPathComponent("a.txt"))
+        func files(_ paths: [String]) throws -> [String] {
+            try InboxSend(["op": .string("email"), "to": .string("test@example.invalid"), "subject": .string("s"), "body": .string("b"),
+                           "approved": .bool(true), "files": .array(paths.map(JSONValue.string))]).files
+        }
+        let sent = try files([alias.path + "/a.txt"])
+        #expect(sent.count == 1 && sent[0].hasSuffix("/real/a.txt"))
+        #expect(throws: MCLError.self) { try files([folder.path + "/link.txt"]) }
+        #expect(throws: MCLError.self) { try files([folder.path + "/a.txt", alias.path + "/a.txt"]) }
+    }
+
+    private func child(_ script: String, prepare: TimeInterval = 10, finish: TimeInterval = 10, body: String = "x",
+                       authorized: @escaping @Sendable () -> Bool = { true }) async -> InboxTask.Outcome {
+        await InboxTask.run(.init(send: ["body": .string(body)]), executable: URL(fileURLWithPath: "/bin/sh"),
+                            arguments: ["-c", script], prepare: prepare, finish: finish, authorized: authorized)
+    }
+
+    @Test func helperIsReleasedOnlyWhileAuthorized() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        defer { for suffix in ["", ".go"] { try? FileManager.default.removeItem(atPath: marker + suffix) } }
+        let answer = #"{"stage":"done","result":{"content":[{"type":"text","text":"mock"}],"isError":false}}"#
+        let normal = await child("read -r job; echo '{\"stage\":\"ready\"}'; read -r go; [ \"$go\" = go ] && echo '\(answer)'")
+        #expect(normal == .done(.text("mock")))
+        // Access is withdrawn while the helper prepares, as when someone answers a macOS prompt.
+        let revoked = await child("read -r job; touch '\(marker)'; sleep 0.4; echo '{\"stage\":\"ready\"}'; read -r go && touch '\(marker).go'",
+                                  authorized: { !FileManager.default.fileExists(atPath: marker) })
+        guard case .failed = revoked else { Issue.record("Expected no submission, got \(revoked)"); return }
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(!FileManager.default.fileExists(atPath: marker + ".go"))
+    }
+
+    @MainActor @Test func stuckHelpersEndWithoutBlockingTheMainActor() async throws {
+        let started = ProcessInfo.processInfo.systemUptime
+        async let preparing = child("read -r job; exec sleep 30", prepare: 0.6)
+        async let unread = child("exec sleep 30", prepare: 0.6, body: String(repeating: "x", count: 1 << 20))
+        async let submitted = child("read -r job; echo '{\"stage\":\"ready\"}'; read -r go; exec sleep 30", finish: 0.6)
+        var ticks = 0
+        for _ in 0..<5 { try await Task.sleep(for: .milliseconds(20)); ticks += 1 }
+        #expect(ticks == 5)
+        for outcome in [await preparing, await unread] {
+            guard case .failed(let result) = outcome else { Issue.record("Expected a timeout, got \(outcome)"); continue }
+            #expect(result.isError)
+        }
+        #expect(await submitted == .uncertain)
+        #expect(ProcessInfo.processInfo.systemUptime - started < 15)
     }
 
     @MainActor @Test func passesOnlyDataToMockHandler() throws {
@@ -40,11 +119,16 @@ import Testing
             "files": .array([.string(file.path)])]
         let mail = try InboxSend(fields)
         let mock = try #require(NSAppleScript(source: """
-        on submit(channel, destination, payload, senderAddress, subjectLine, filePaths)
+        on prepare(channel, destination, payload, senderAddress, subjectLine, filePaths)
             return (channel is "email" and destination is "test@example.invalid" and subjectLine is "Fixture" and payload contains "💬" and (count of filePaths) is 1 and item 1 of filePaths ends with "file with spaces.txt")
+        end prepare
+        on submit(channel, destination, payload, senderAddress, subjectLine, filePaths)
+            error "stopped"
         end submit
         """))
-        #expect(!mail.invoke(mock).isError)
+        #expect(mail.prepare(mock) == nil)
+        #expect(mail.submit(mock) == InboxSend.unconfirmed)
+        #expect(mail.script() != nil)
         fields["files"] = .array([.string(root.path)])
         #expect(throws: MCLError.self) { try InboxSend(fields) }
         fields["files"] = .array([.string("relative.txt")])

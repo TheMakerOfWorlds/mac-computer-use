@@ -540,6 +540,10 @@ struct PermissionsOnboardingView: View {
                 Button("Reveal App", action: model.revealApp)
             }
             Spacer()
+            if model.page == .desktop {
+                // macOS may hide a new grant from a running app, so this can't wait for one to appear.
+                Button("Restart App", action: model.relaunch)
+            }
             Button("Done", action: model.dismiss)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)

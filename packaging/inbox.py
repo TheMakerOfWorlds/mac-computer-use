@@ -140,11 +140,13 @@ def message_text(text, blob):
     if (text and text != "\ufffc") or not blob:
         return text or ""
     # The class reference byte is 0x94 for NSString and 0x95 for NSMutableString.
-    _, marker, data = blob.partition(b"NSString\x01")
-    if not marker or data[1:4] != b"\x84\x01+" or len(data) < 5:
+    _, _, data = blob.partition(b"NSString\x01")
+    if data[:4] not in (b"\x94\x84\x01+", b"\x95\x84\x01+") or len(data) < 5:
         return ""
     data = data[4:]
     width = {0x81: 2, 0x82: 4}.get(data[0], 0)
+    if not width and data[0] > 0x7f:
+        return ""
     size = int.from_bytes(data[1:1 + width], "little") if width else data[0]
     start = 1 + width
     if size > len(data) - start:

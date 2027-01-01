@@ -43,6 +43,9 @@ enum InboxAttachment {
             return .text(end < document.pageCount ? "No match. [next offset=\(end)]" : "No matching PDF text.")
         }
         guard value["format"] == .string("image"), let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let size = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = size[kCGImagePropertyPixelWidth] as? Int, let height = size[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 100_000_000 / height,
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 1200

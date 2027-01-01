@@ -32,6 +32,11 @@ import Testing
                  "guestIsolation", "boundedActivity", "unsafeStorageRejected", "hostClipboardPolicy"].allSatisfy(checks.contains))
     }
 
+    @Test func inboxHelperRefusesOtherParents() throws {
+        let result = try run(binary("MacControlLanes"), ["--inbox-task"])
+        #expect(result.status == EX_NOPERM && result.output.isEmpty)
+    }
+
     @Test func loginSelfTestDoesNotRequireBundle() throws {
         let result = try run(binary("lanes-login"), ["--self-test"])
         #expect(result.status == 0)

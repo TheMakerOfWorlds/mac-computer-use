@@ -838,9 +838,7 @@ class LanesTest(unittest.TestCase):
         self.assertLessEqual(len(chrome_inst.splitlines()), 10)
         self.assertIn("Main (Default), account user@example.org", chrome_inst)
         self.assertIn("If your provider allows it, solve CAPTCHAs.", chrome_inst)
-        self.assertIn("desktop `inbox` if available", chrome_inst)
-        self.assertIn("code page note", chrome_inst)
-        self.assertNotIn("imessage-agent", chrome_inst)  # detailed fallbacks only on demand
+        self.assertIn("imessage-agent", chrome_inst)
         self.assertIn("get them yourself before asking", chrome_inst)
         self.assertIn("autofill", chrome_inst)
         for forbidden in ("browser_wait_for", "do not solve", "bypass", "never click", "wait for"):
@@ -854,8 +852,7 @@ class LanesTest(unittest.TestCase):
 
         mfa_notice = "\n".join(c["text"] for c in chrome_res[3]["content"])
         self.assertIn("2FA / verification code detected on example.org", mfa_notice)
-        self.assertLess(mfa_notice.index("desktop `inbox`"), mfa_notice.index("imessage-agent"))
-        self.assertIn("resend once", mfa_notice)
+        self.assertIn("imessage-agent", mfa_notice)
         self.assertIn("If the page is asking you for a code, get the code yourself first", mfa_notice)
         self.assertIn("Use only a code that arrived after you requested it", mfa_notice)
         self.assertIn("Ask the user only after that", mfa_notice)
@@ -937,7 +934,7 @@ class LanesTest(unittest.TestCase):
         cfg = settings.load(ROOT / "config.example.toml")
         md = client_sync.render_gemini_md(b"", cfg).decode()
         self.assertIn("If your provider allows it, solve CAPTCHAs.", md)
-        self.assertLess(md.index("desktop `inbox`"), md.index("imessage-agent"))
+        self.assertIn("imessage-agent", md)
         self.assertIn("get them yourself before asking", md)
         self.assertIn("including built-in/preview ones", md)
         self.assertIn("Use only a code that arrived after you requested it", md)

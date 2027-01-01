@@ -16,6 +16,11 @@ import MCLContracts
         }
         let dependencies = BrokerDependencies(observer: base.observer, input: base.input, browser: base.browser,
                                               vm: base.vm, router: base.router, toolExecutor: sentinel)
+        // A one-pixel GIF, decoded by this executable's disposable helper.
+        let pixel = JSONValue.object(["format": .string("image"), "data": .string("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")])
+        let preview = await InboxTask.run(.init(document: pixel, fields: ["op": .string("files"), "part": .int(1)]), prepare: 20) { true }
+        guard case .done(let picture) = preview else { throw MCLError(code: .internalError, message: "Self-test failed: inbox_helper") }
+        try check(!picture.isError && picture.content.count == 2, "inbox_helper")
         let forged = SessionContext(clientID: "untrusted", laneID: "remote:invalid", laneKind: .remote)
         var revokedToken = ""
         do {
